@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
+#include <windows.h>
 
 // -------------------------------------------------------
 // БЕЗОПАСНЫЙ ЛОГГЕР (Защищен от вылетов)
@@ -62,6 +63,8 @@ typedef HRESULT(WINAPI* PFN_SetFVF)(IDirect3DDevice9*, DWORD);
 typedef HRESULT(WINAPI* PFN_SetStreamSourceFreq)(IDirect3DDevice9*, UINT, UINT);
 typedef HRESULT(WINAPI* PFN_SetTexture)(IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
 typedef HRESULT(WINAPI* PFN_SetTextureStageState)(IDirect3DDevice9*, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD);
+// НОВЫЙ ХУК ДЛЯ ANTI-CULLING
+typedef HRESULT(WINAPI* PFN_SetRenderState)(IDirect3DDevice9*, D3DRENDERSTATETYPE, DWORD);
 
 static PFN_SetVertexShaderConstantF  g_origSetVSConstF = nullptr;
 static PFN_SetVertexShader           g_origSetVS = nullptr;
@@ -71,6 +74,7 @@ static PFN_SetFVF                    g_origSetFVF = nullptr;
 static PFN_SetStreamSourceFreq       g_origSetStreamSourceFreq = nullptr;
 static PFN_SetTexture                g_origSetTexture = nullptr;
 static PFN_SetTextureStageState      g_origSetTextureStageState = nullptr;
+static PFN_SetRenderState            g_origSetRenderState = nullptr;
 
 bool        g_bRemixReady = false;
 bool        g_bHooksInstalled = false;
@@ -104,8 +108,12 @@ static thread_local bool      t_bInTextureHook = false;
 
 static DWORD g_MaxVPWidth = 0;
 
+// Оригинальные стейты для восстановления ванильной картинки
+static DWORD g_OrigColorOp = 0, g_OrigColorArg1 = 0, g_OrigColorArg2 = 0, g_OrigAlphaOp = 0, g_OrigAlphaArg1 = 0;
+
 namespace VTIdx {
     enum {
+        SetRenderState = 57, // Индекс SetRenderState в VTable D3D9
         SetTexture = 65,
         SetTextureStageState = 67,
         DrawPrimitive = 81,
@@ -181,8 +189,14 @@ static int GetTextureScore(IDirect3DBaseTexture9* pTex, bool isStage0, char* out
         else if (f == D3DFMT_A8R8G8B8 || f == D3DFMT_X8R8G8B8 ||
             f == D3DFMT_A8B8G8R8 || f == D3DFMT_X8B8G8R8 ||
             f == D3DFMT_R5G6B5 || f == D3DFMT_A1R5G5B5 || f == D3DFMT_A4R4G4B4 ||
-            f == 21 || f == 22 ||
-            f == D3DFMT_A8 || f == D3DFMT_L8) { // Добавлены A8/L8 для NPC!
+            f == 21 || f == 22) {
+            isColor = true;
+        }
+
+        // РЕШЕНИЕ ПРОБЛЕМЫ БЕЛОГО МИРА:
+        // Разрешаем A8/L8 только для нулевого слота (чтобы узнать их размер), 
+        // но ЗАПРЕЩАЕМ брать их как доноров на замену, чтобы не было белого мира
+        if (isStage0 && (f == D3DFMT_A8 || f == D3DFMT_L8 || f == 28 || f == 50)) {
             isColor = true;
         }
 
@@ -211,7 +225,7 @@ static void ApplyStatesToRemix(IDirect3DDevice9* pDev)
     if (vp.Width > g_MaxVPWidth) g_MaxVPWidth = vp.Width;
     bool isMainCamera = (g_MaxVPWidth > 0 && vp.Width >= g_MaxVPWidth * 8 / 10);
 
-    // СОРТИРОВКА КАМЕР (Защита от крашей и расплющивания партиклов)
+    // СОРТИРОВКА КАМЕР
     if (g_bIsUI)
     {
         D3DXMATRIX id, ortho;
@@ -238,12 +252,25 @@ static void ApplyStatesToRemix(IDirect3DDevice9* pDev)
         }
     }
 
+    // =======================================================
+    // ЗАЩИТА ЭКРАННОГО БУФЕРА (Post-Processing & UI Overlay)
+    // =======================================================
+    bool isScreenBuffer = false;
+    if (g_CurrentTextures[0] && g_CurrentTextures[0]->GetType() == D3DRTYPE_TEXTURE) {
+        D3DSURFACE_DESC desc = {};
+        if (SUCCEEDED(static_cast<IDirect3DTexture9*>(g_CurrentTextures[0])->GetLevelDesc(0, &desc))) {
+            if (desc.Usage & D3DUSAGE_RENDERTARGET) isScreenBuffer = true;
+            if (desc.Format == 113) isScreenBuffer = true; // Защита Fmt:113 (A16B16G16R16F HDR buffer)
+            if (g_MaxVPWidth > 1000 && desc.Width == g_MaxVPWidth) isScreenBuffer = true; // Защита полноэкранных квадов
+        }
+    }
+
     // --- УМНАЯ ПОДМЕНА ТЕКСТУР ---
     char log0[128] = { 0 };
     int stage0Score = GetTextureScore(g_CurrentTextures[0], true, log0, sizeof(log0));
 
-    // Ищем замену только если на 0-м слоте нет отличной текстуры
-    if (stage0Score < 64 * 64)
+    // Ищем замену только если это НЕ экранный буфер!
+    if (!isScreenBuffer && stage0Score < 64 * 64)
     {
         int bestStage = -1;
         int maxScore = stage0Score > 0 ? stage0Score : 0;
@@ -252,14 +279,29 @@ static void ApplyStatesToRemix(IDirect3DDevice9* pDev)
         for (int i = 1; i <= 3; ++i) {
             if (g_CurrentTextures[i] && g_CurrentTextures[i] != g_CurrentTextures[0]) {
 
-                // ЗАЩИТА ОТ МЕРЦАНИЯ: Отсекаем текстуры, залипшие от прошлых зданий!
                 if ((g_GlobalDrawCallCounter - g_TextureLastSetDrawCall[i]) > 3) continue;
+
+                // ЗАЩИТА: не берём рендер-таргеты/экранные буферы со stage 1-3.
+                // Именно они давали "вывернутые" текстуры на машинах (640x360 Fmt:50)
+                bool skipThis = false;
+                if (g_CurrentTextures[i]->GetType() == D3DRTYPE_TEXTURE) {
+                    D3DSURFACE_DESC descCheck = {};
+                    if (SUCCEEDED(static_cast<IDirect3DTexture9*>(g_CurrentTextures[i])->GetLevelDesc(0, &descCheck))) {
+                        if (descCheck.Usage & D3DUSAGE_RENDERTARGET) skipThis = true;
+                        if (descCheck.Usage & D3DUSAGE_DEPTHSTENCIL) skipThis = true;
+                        if (descCheck.Format == 113) skipThis = true; // HDR буфер
+                        // Неквадратные текстуры экранных пропорций (640x360 и т.п.) — буферы
+                        if (descCheck.Width != descCheck.Height &&
+                            descCheck.Width >= 320 && (descCheck.Width % 16 == 0) &&
+                            fabs((float)descCheck.Width / (float)descCheck.Height - 16.0f / 9.0f) < 0.05f)
+                            skipThis = true;
+                    }
+                }
+                if (skipThis) continue;
 
                 char logI[128] = { 0 };
                 int score = GetTextureScore(g_CurrentTextures[i], false, logI, sizeof(logI));
 
-                // АККУРАТНЫЙ МНОЖИТЕЛЬ (x2): Спасает машины от динамической смены текстур,
-                // но всё ещё позволяет вытаскивать настоящую текстуру когтей со слота 1.
                 if (i == 1) score *= 2;
 
                 if (score > maxScore) {
@@ -280,7 +322,6 @@ static void ApplyStatesToRemix(IDirect3DDevice9* pDev)
             t_bInTextureHook = true;
             g_origSetTexture(pDev, 0, g_CurrentTextures[bestStage]);
 
-            // Проброс UV-развертки (Текстуры лягут ровно)
             D3DXMATRIX targetUVMatrix;
             if (SUCCEEDED(pDev->GetTransform((D3DTRANSFORMSTATETYPE)(D3DTS_TEXTURE0 + bestStage), &targetUVMatrix))) {
                 pDev->SetTransform(D3DTS_TEXTURE0, &targetUVMatrix);
@@ -292,6 +333,15 @@ static void ApplyStatesToRemix(IDirect3DDevice9* pDev)
             t_bInTextureHook = false;
         }
     }
+
+    // =======================================================
+    // СОХРАНЕНИЕ ВАНИЛЬНЫХ НАСТРОЕК (Для RTX OFF)
+    // =======================================================
+    pDev->GetTextureStageState(0, D3DTSS_COLOROP, &g_OrigColorOp);
+    pDev->GetTextureStageState(0, D3DTSS_COLORARG1, &g_OrigColorArg1);
+    pDev->GetTextureStageState(0, D3DTSS_COLORARG2, &g_OrigColorArg2);
+    pDev->GetTextureStageState(0, D3DTSS_ALPHAOP, &g_OrigAlphaOp);
+    pDev->GetTextureStageState(0, D3DTSS_ALPHAARG1, &g_OrigAlphaArg1);
 
     g_origSetTextureStageState(pDev, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
     g_origSetTextureStageState(pDev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
@@ -309,17 +359,36 @@ static void RestoreStatesAfterDraw(IDirect3DDevice9* pDev)
         t_bInTextureHook = false;
         g_bStage0Overridden = false;
     }
+
+    // ВОЗВРАЩАЕМ ВАНИЛЬНЫЕ НАСТРОЙКИ ОБРАТНО!
+    g_origSetTextureStageState(pDev, 0, D3DTSS_COLOROP, g_OrigColorOp);
+    g_origSetTextureStageState(pDev, 0, D3DTSS_COLORARG1, g_OrigColorArg1);
+    g_origSetTextureStageState(pDev, 0, D3DTSS_COLORARG2, g_OrigColorArg2);
+    g_origSetTextureStageState(pDev, 0, D3DTSS_ALPHAOP, g_OrigAlphaOp);
+    g_origSetTextureStageState(pDev, 0, D3DTSS_ALPHAARG1, g_OrigAlphaArg1);
+
     g_bIsUI = false;
 }
 
 // -------------------------------------------------------
 // ХУКИ
 // -------------------------------------------------------
+
+HRESULT WINAPI Hooked_SetRenderState(IDirect3DDevice9* pDev, D3DRENDERSTATETYPE State, DWORD Value)
+{
+    // ANTI-CULLING: Принудительно отключаем отсечение невидимых граней (Backface Culling)
+    // D3DCULL_NONE равно 1
+    if (State == D3DRS_CULLMODE) {
+        Value = 1; // D3DCULL_NONE
+    }
+    return g_origSetRenderState(pDev, State, Value);
+}
+
 HRESULT WINAPI Hooked_SetTexture(IDirect3DDevice9* pDev, DWORD Stage, IDirect3DBaseTexture9* pTexture)
 {
     if (!t_bInTextureHook && Stage < 8) {
         g_CurrentTextures[Stage] = pTexture;
-        g_TextureLastSetDrawCall[Stage] = g_GlobalDrawCallCounter; // Засекаем свежесть
+        g_TextureLastSetDrawCall[Stage] = g_GlobalDrawCallCounter;
     }
     return g_origSetTexture(pDev, Stage, pTexture);
 }
@@ -394,7 +463,8 @@ HRESULT WINAPI Hooked_SetVertexShaderConstantF(
                 g_matView._41 = matVP._41 / sx; g_matView._42 = matVP._42 / sy; g_matView._43 = matVP._44; g_matView._44 = 1.f;
 
                 D3DXMatrixIdentity(&g_matProj);
-                g_matProj._11 = sx; g_matProj._22 = sy;
+                g_matProj._11 = sx;
+                g_matProj._22 = sy;
                 g_matProj._33 = A;  g_matProj._34 = 1.f;
                 g_matProj._43 = B;  g_matProj._44 = 0.f;
 
@@ -435,13 +505,12 @@ HRESULT WINAPI Hooked_DrawIndexedPrimitive(
     INT BaseVertexIndex, UINT MinVertexIndex,
     UINT NumVertices, UINT StartIndex, UINT PrimitiveCount)
 {
-    // АНТИ-ВСПЫШКА: Если нет текстуры, и это не интерфейс - просто отменяем отрисовку!
     if (g_CurrentTextures[0] == nullptr && !g_bIsUI && !g_bIsShadowMap && NumVertices < 10) {
         return D3D_OK;
     }
 
     g_TotalDrawCalls++;
-    g_GlobalDrawCallCounter++; // Бесконечный таймер свежести
+    g_GlobalDrawCallCounter++;
     ApplyStatesToRemix(pDev);
     HRESULT hr = g_origDrawIndexed(pDev, Type, BaseVertexIndex, MinVertexIndex, NumVertices, StartIndex, PrimitiveCount);
     RestoreStatesAfterDraw(pDev);
@@ -490,6 +559,7 @@ bool InstallHooks(IDirect3DDevice9* pDevice)
         if (MH_CreateHook(tgt, det, orig) == MH_OK) MH_EnableHook(tgt);
         };
 
+    Hook(GetVTableFunc(pDevice, VTIdx::SetRenderState), &Hooked_SetRenderState, (void**)&g_origSetRenderState);
     Hook(GetVTableFunc(pDevice, VTIdx::SetVertexShaderConstantF), &Hooked_SetVertexShaderConstantF, (void**)&g_origSetVSConstF);
     Hook(GetVTableFunc(pDevice, VTIdx::SetVertexShader), &Hooked_SetVertexShader, (void**)&g_origSetVS);
     Hook(GetVTableFunc(pDevice, VTIdx::SetFVF), &Hooked_SetFVF, (void**)&g_origSetFVF);
