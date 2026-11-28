@@ -42,6 +42,8 @@ A native 32-bit Rust compatibility layer (`prototype_rtx.asi`) and companion 64-
 
 ## Architecture & Pipeline
 
+> For low-level reverse-engineering details (verified `prototypeenginef.dll` RVAs for `18E4`/`D331`, `LightingManager` & `pure3d::Light` memory layouts, shader hashes, D3D9 render pass quirks, and open contributor targets), see **[`docs/ENGINE_NOTES.md`](docs/ENGINE_NOTES.md)**.
+
 The Cargo workspace (`Cargo.toml`) builds two binaries:
 
 | Crate | Target | Output | Role |
