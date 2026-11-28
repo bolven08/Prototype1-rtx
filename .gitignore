@@ -1,0 +1,34 @@
+# Build outputs, staging & temporary artifacts
+/target/
+/out/
+/build-x86/
+/build-x64/
+/deps/
+**/__pycache__/
+*.pyc
+
+# Binaries, archives, debug symbols & logs
+*.exe
+*.dll
+*.asi
+*.bin
+*.zip
+*.7z
+*.pdb
+*.lib
+*.log
+*.bak
+*.nv-gpudmp
+
+# Game assets, third-party fixes & installer binary media
+/installer/PrototypeFix/
+/installer/Prototype/
+/installer/assets/
+/installer/cover_*.jpg
+/installer/cover_*.png
+/installer/icons_sheet.*
+/screenshots/
+*.rcf
+*.p3d
+*.dds
+*.vcdiff
