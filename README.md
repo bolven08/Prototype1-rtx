@@ -196,35 +196,47 @@ build.cmd
 
 ### Building the Windows Installer (Inno Setup 6)
 
-The installer script lives at [`installer/prototype_rtx_installer.iss`](installer/prototype_rtx_installer.iss). It produces a multi-volume (`DiskSpanning=yes`, `DiskSliceSize=1800000000`, `lzma2/fast`) Windows setup package (`Prototype_RTX_v60.1_Setup.exe` + `.bin` slices) excluding the RTX Remix Plus runtime binaries:
+The installer script lives at [`installer/prototype_rtx_installer.iss`](installer/prototype_rtx_installer.iss). It produces a multi-volume (`DiskSpanning=yes`, `DiskSliceSize=1800000000`, `lzma2/fast`) Windows setup package excluding the RTX Remix runtime binaries:
 
 ```powershell
-# Fast UI preview build (no game asset packing)
+# Fast UI preview build (no asset packing)
 ISCC.exe /DUI_PREVIEW installer\prototype_rtx_installer.iss
 
-# Full release installer build (requires local game/asset source directories configured in the script)
-ISCC.exe installer\prototype_rtx_installer.iss
+# Clean public / Nexus Mods release installer (Prototype_RTX_v60.1_Nexus_Setup.exe + Setup-1..2.bin)
+ISCC.exe /DNEXUS_EDITION installer\prototype_rtx_installer.iss
 ```
 
 ---
 
 ## Installation (End-Users) & Known Issues
 
+**Official Nexus Mods page:** https://www.nexusmods.com/prototype/mods/148
+
+### Required External Dependencies (Install Separately)
+
+The public release installer (~2.5 GB download / ~5 GB on disk, including **32 material packages** in `rtx-remix\mods\`) does **not** bundle third-party game assets, crash fixes, or RTX Remix runtimes. Install these separately first:
+
+1. **Prototype Crash Fix** ([PrototypeFix](https://www.nexusmods.com/prototype/mods/52)) — provides the ASI loader (`binkw32.dll` for `prototype_rtx.asi`) and modern CPU crash fixes.
+2. **prototype 2015 Remastered model material textures** — https://www.nexusmods.com/prototype/mods/85
+3. **One RTX Remix runtime of your choice** *(do **not** install both simultaneously)*:
+   - **RTX Remix Plus 2.0+** *(recommended)* — https://github.com/RemixProjGroup/dxvk-remix/
+   - **OR** alternative fork **GTAIV RTX Remix Runtime 1.8.0** *(by xoxor4d)*
+
 ### Step-by-Step Installation
 
-1. **Prepare a clean *Prototype* (2009) installation:** If your game directory already contains a leftover modified `art/` folder from older mods, back it up or remove it first.
-2. **Install RTX Remix Plus 2.0+ FIRST:** Download the latest **RTX Remix Plus 2.0+** release from [RemixProjGroup/dxvk-remix](https://github.com/RemixProjGroup/dxvk-remix/releases) and extract it into your *Prototype* game root folder (so `d3d9.dll` and `.trex\` are present next to `prototypef.exe`).
-3. **Download & run the v60.1 installer:** From this repository's [**Releases**](../../releases), download **all 4 files** into the **same folder**:
-   - `Prototype_RTX_v60.1_Setup.exe`
-   - `Prototype_RTX_v60.1_Setup-1.bin`
-   - `Prototype_RTX_v60.1_Setup-2.bin`
-   - `Prototype_RTX_v60.1_Setup-3.bin`
-   Run `Prototype_RTX_v60.1_Setup.exe` and point it to your *Prototype* folder. The installer automatically backs up vanilla `art.rcf` / `cells.rcf` (`art123.rcf123` / `cells123.rcf123`), original DLL/EXE files, and Remix Plus's default `.trex\bridge.conf` into `_rtx_mod_backup\`, applies the `PrototypeFix` launch patch, and installs the v60.1 plugin, configs, and mods.
-4. **Launch Options:** Add the following launch parameters (Steam → Properties → Launch Options, or shortcut target):
+1. **Install Prototype Crash Fix** into your *Prototype* (2009) root folder (and apply its Steam launch fix if needed).
+2. **Install [prototype 2015 Remastered model material textures](https://www.nexusmods.com/prototype/mods/85)** following its instructions.
+3. **Install ONE RTX Remix runtime:** Extract either **RTX Remix Plus 2.0+** ([RemixProjGroup/dxvk-remix](https://github.com/RemixProjGroup/dxvk-remix/)) **or** **GTAIV RTX Remix Runtime 1.8.0** (*by xoxor4d*) into your *Prototype* game root folder (so `d3d9.dll` and `.trex\` are present next to `prototypef.exe`).
+4. **Download & run the v60.1 installer:** From this repository's [**Releases**](../../releases) (or [Nexus Mods](https://www.nexusmods.com/prototype/mods/148)), download **all 3 files** (~2.5 GB total) into the **same folder**:
+   - `Prototype_RTX_v60.1_Nexus_Setup.exe`
+   - `Prototype_RTX_v60.1_Nexus_Setup-1.bin`
+   - `Prototype_RTX_v60.1_Nexus_Setup-2.bin`
+   Run `Prototype_RTX_v60.1_Nexus_Setup.exe` and point it to your *Prototype* folder. Setup backs up the default `.trex\bridge.conf` into `_rtx_mod_backup\` and installs `prototype_rtx.asi`, `prototype_rtx.ini`, `prototype_sky_reader.exe`, tuned `rtx.conf` / `user.conf`, **32 material packs** in `rtx-remix\mods\`, and optional saves (`Documents\Prototype`, backing up existing saves to `Documents\Prototype_backup`).
+5. **Launch Options:** Add the following launch parameters (Steam → Properties → Launch Options, or shortcut target):
    ```text
    NoMovie Windowed
    ```
-5. **Clean Uninstall:** Run `_rtx_mod_uninstall\unins000.exe` (or uninstall via Windows *Installed Apps*). It removes mod files and restores `art.rcf`, `cells.rcf`, original binaries, and the original `.trex\bridge.conf` without deleting your RTX Remix Plus runtime or backed-up saves (`Documents\Prototype_backup`).
+6. **Clean Uninstall:** Run `_rtx_mod_uninstall\unins000.exe` (or uninstall via Windows *Installed Apps*). It removes mod files and restores the original `.trex\bridge.conf` without touching original game archives, separately installed texture mods, Prototype Crash Fix, the RTX Remix runtime, or backed-up saves (`Documents\Prototype_backup`).
 
 ### Known Issues (v60.1)
 
