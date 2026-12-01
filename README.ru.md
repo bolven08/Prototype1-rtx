@@ -248,6 +248,7 @@ ISCC.exe /DNEXUS_EDITION installer\prototype_rtx_installer.iss
 
 ## Благодарности и дисклеймер
 
+- **[hopelessnes5](https://github.com/hopelessnes5/)** — PBR-материалы.
 - **[RTX Remix Plus (`RemixProjGroup/dxvk-remix`)](https://github.com/RemixProjGroup/dxvk-remix)** — расширенный рантайм DXVK-Remix и мост Remix API 1.0.0.
 - **[NVIDIA RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix)** — платформа трассировки пути и инструментарий.
 - **[PrototypeFix](https://www.nexusmods.com/prototype/mods/52)** (автор *emoose*) — фиксы вылетов, Ultimate ASI Loader (`binkw32.dll`) и патч запуска Steam-версии.

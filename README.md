@@ -248,6 +248,7 @@ The public release installer (~2.5 GB download / ~5 GB on disk, including **32 m
 
 ## Credits & Disclaimer
 
+- **[hopelessnes5](https://github.com/hopelessnes5/)** — PBR materials.
 - **[RTX Remix Plus (`RemixProjGroup/dxvk-remix`)](https://github.com/RemixProjGroup/dxvk-remix)** — extended DXVK-Remix runtime & Remix API 1.0.0 bridge.
 - **[NVIDIA RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix)** — path-tracing runtime and toolkit.
 - **[PrototypeFix](https://www.nexusmods.com/prototype/mods/52)** (by *emoose*) — crash fixes, Ultimate ASI Loader (`binkw32.dll`), and Steam launch fix.
