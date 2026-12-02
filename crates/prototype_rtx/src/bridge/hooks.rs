@@ -10,7 +10,7 @@ use crate::bridge::particle_query_replay::{
 use crate::bridge::remix_api_client::{record_frame_tick, report_remix_api_telemetry};
 use crate::bridge::render_performance::{
     render_optimizations_enabled, render_performance_frame, reset_render_performance, DrawPhase,
-    FrameRegion, RenderDrawSample, RenderFrameRegion,
+    RenderDrawSample,
 };
 use crate::bridge::submission_diagnostics::{
     initialize_submission_diagnostics, shutdown_submission_diagnostics,
@@ -27,9 +27,8 @@ use crate::bridge::vertex_range_guard::{
     initialize_vertex_range_guard, invalidate_vertex_range_shadow_state, reset_vertex_range_guard,
     shutdown_vertex_range_guard, vertex_range_guard_frame, VertexRangeGuard,
 };
-use crate::engine::identity::{is_verified_engine, resolve_engine_layout};
 use crate::engine::main_camera::{
-    current_main_renderer_camera, install_main_renderer_camera, invalidate_main_renderer_camera,
+    current_main_renderer_camera, invalidate_main_renderer_camera,
     report_main_renderer_camera,
 };
 use crate::engine::visibility::{
@@ -51,7 +50,6 @@ use crate::ffi::d3d9::{
 use crate::ffi::minhook::{
     MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_RemoveHook, MH_ALL_HOOKS, MH_OK,
 };
-use crate::ffi::seh::seh_try;
 use crate::log_msg;
 use crate::math::camera_cache::CameraRecoveryCache;
 use crate::math::camera_math::{
@@ -67,11 +65,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use windows_sys::Win32::Foundation::{HMODULE, RECT};
-use windows_sys::Win32::System::Memory::{
-    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
-};
+use windows_sys::Win32::Foundation::RECT;
 
 pub static G_DEVICE: AtomicPtr<IDirect3DDevice9> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -80,9 +74,6 @@ pub fn active_device() -> *mut IDirect3DDevice9 {
     G_DEVICE.load(Ordering::Acquire)
 }
 
-type ViewSetupRenderFn = unsafe extern "fastcall" fn(*mut c_void, *mut c_void);
-type MainWorldRenderFn = unsafe extern "thiscall" fn(*mut c_void, i32) -> i32;
-type SetViewMatrixFn = unsafe extern "thiscall" fn(*mut c_void, *const D3DMATRIX);
 
 type DrawPrimitiveFn =
     unsafe extern "system" fn(*mut IDirect3DDevice9, D3DPRIMITIVETYPE, UINT, UINT) -> HRESULT;
@@ -116,9 +107,6 @@ type DrawIndexedPrimitiveUpFn = unsafe extern "system" fn(
 type ResetFn =
     unsafe extern "system" fn(*mut IDirect3DDevice9, *mut D3DPRESENT_PARAMETERS) -> HRESULT;
 
-static ORIG_VIEW_SETUP_RENDER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_MAIN_WORLD_RENDER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_SET_VIEW_MATRIX: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 static ORIG_DRAW_PRIM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DRAW_INDEXED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -127,7 +115,6 @@ static ORIG_DRAW_INDEXED_UP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_m
 static ORIG_RESET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
-static IN_VIEW_SETUP: AtomicBool = AtomicBool::new(false);
 static PUBLISHED_VIS_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
 
 // Lock-free hot-path mirror values & counters to avoid per-draw SrwLock contention.
@@ -246,7 +233,6 @@ struct HookState {
     cam_near: f32,
     cam_far: f32,
     has_engine_camera: bool,
-    real_camera_dumped: bool,
     main_target_width: UINT,
     main_target_height: UINT,
     frame_count: UINT,
@@ -275,7 +261,6 @@ impl HookState {
             cam_near: 0.0,
             cam_far: 0.0,
             has_engine_camera: false,
-            real_camera_dumped: false,
             main_target_width: 0,
             main_target_height: 0,
             frame_count: 0,
@@ -495,177 +480,6 @@ unsafe fn install_depth_boundaries(dev: *mut IDirect3DDevice9) -> bool {
 }
 
 // Engine stable-camera hooks
-
-unsafe extern "thiscall" fn hooked_main_world_render(p_this: *mut c_void, param_2: i32) -> i32 {
-    let orig = ORIG_MAIN_WORLD_RENDER.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let _timer = RenderFrameRegion::new(FrameRegion::EngineWorld);
-        let f: MainWorldRenderFn = std::mem::transmute(orig);
-        return f(p_this, param_2);
-    }
-    0
-}
-
-unsafe extern "thiscall" fn hooked_set_view_matrix(
-    p_this: *mut c_void,
-    p_matrix: *const D3DMATRIX,
-) {
-    if IN_VIEW_SETUP.load(Ordering::Relaxed) && !p_matrix.is_null() {
-        let mat = *p_matrix;
-        if matrix::is_matrix_safe(&mat) {
-            let det = matrix::determinant(&mat);
-            if det.abs() > 0.0001 {
-                let mut st = STATE.write();
-                st.raw_engine_view = mat;
-                st.has_engine_camera = true;
-                st.engine_frame = st.frame_count;
-                st.engine_view_hits += 1;
-            }
-        }
-    }
-    let orig = ORIG_SET_VIEW_MATRIX.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let f: SetViewMatrixFn = std::mem::transmute(orig);
-        f(p_this, p_matrix);
-    }
-}
-
-unsafe extern "fastcall" fn hooked_view_setup_render(p_this: *mut c_void, edx: *mut c_void) {
-    STATE.write().engine_setup_hits += 1;
-    IN_VIEW_SETUP.store(true, Ordering::Relaxed);
-
-    let orig = ORIG_VIEW_SETUP_RENDER.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let f: ViewSetupRenderFn = std::mem::transmute(orig);
-        f(p_this, edx);
-    }
-
-    IN_VIEW_SETUP.store(false, Ordering::Relaxed);
-
-    if !p_this.is_null() {
-        let params = seh_try(|| -> Option<(f32, f32, f32, f32)> {
-            let p_camera = *((p_this as *const u8).add(0x18) as *const usize);
-            if p_camera == 0 {
-                return None;
-            }
-            let cam = p_camera as *const u8;
-            let proj_mode = *(cam.add(0x10) as *const i8);
-            let fov_h = *(cam.add(0x14) as *const f32);
-            let aspect = *(cam.add(0x1C) as *const f32);
-            let near_plane = *(cam.add(0x20) as *const f32);
-            let far_plane = *(cam.add(0x24) as *const f32);
-            if proj_mode == 0
-                && fov_h > 0.01
-                && aspect >= 1.3
-                && is_horizontal_fov_valid(fov_h, aspect, near_plane, far_plane)
-            {
-                Some((fov_h, aspect, near_plane, far_plane))
-            } else {
-                None
-            }
-        })
-        .ok()
-        .flatten();
-
-        if let Some((fov_h, aspect, near_plane, far_plane)) = params {
-            let mut st = STATE.write();
-            st.cam_fov_x = fov_h;
-            st.cam_aspect = aspect;
-            st.cam_near = near_plane;
-            st.cam_far = far_plane;
-            if !st.real_camera_dumped && st.has_engine_camera {
-                let fov_v = 2.0 * ((fov_h * 0.5).tan() / aspect).atan();
-                log_msg!(
-                    "[REAL-CAM] Camera: HorizFOV={:.2} deg, VertFOV={:.2} deg, Aspect={:.3}, Near={:.2}, Far={:.1}\n",
-                    fov_h * (180.0 / 3.14159265f32),
-                    fov_v * (180.0 / 3.14159265f32),
-                    aspect,
-                    near_plane,
-                    far_plane
-                );
-                st.real_camera_dumped = true;
-            }
-        }
-    }
-}
-
-pub fn install_engine_camera_hook(h_engine: HMODULE) -> bool {
-    if h_engine.is_null() {
-        return false;
-    }
-    if resolve_engine_layout(h_engine).is_some() {
-        let installed = install_main_renderer_camera(h_engine);
-        log_msg!(
-            "[V51-MAIN-VIEW] engine main-view hook installed={}\n",
-            installed as i32
-        );
-        return installed;
-    }
-    if !is_verified_engine(h_engine) {
-        return false;
-    }
-    let hooks: [(usize, *mut c_void, &AtomicPtr<c_void>); 3] = [
-        (
-            0x73A490,
-            hooked_view_setup_render as *mut c_void,
-            &ORIG_VIEW_SETUP_RENDER,
-        ),
-        (
-            0x768670,
-            hooked_main_world_render as *mut c_void,
-            &ORIG_MAIN_WORLD_RENDER,
-        ),
-        (
-            0x615390,
-            hooked_set_view_matrix as *mut c_void,
-            &ORIG_SET_VIEW_MATRIX,
-        ),
-    ];
-    let mut created = Vec::with_capacity(3);
-    let mut ok = true;
-    unsafe {
-        for &(rva, detour, slot) in &hooks {
-            let address = (h_engine as *const u8).add(rva) as *mut c_void;
-            let mut memory: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            let exec_mask =
-                PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-            let mut orig: *mut c_void = std::ptr::null_mut();
-            if VirtualQuery(
-                address,
-                &mut memory,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            ) == 0
-                || memory.State != MEM_COMMIT
-                || (memory.Protect & exec_mask) == 0
-                || MH_CreateHook(address, detour, &mut orig) != MH_OK
-            {
-                ok = false;
-                break;
-            }
-            slot.store(orig, Ordering::Release);
-            created.push(address);
-        }
-        if ok {
-            for &addr in &created {
-                if MH_EnableHook(addr) != MH_OK {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
-            for &addr in &created {
-                MH_DisableHook(addr);
-                MH_RemoveHook(addr);
-            }
-        }
-    }
-    log_msg!(
-        "[V24-ENGINE] Fixed camera hooks enabled={}; shader camera remains available\n",
-        ok as i32
-    );
-    ok
-}
 
 unsafe fn refresh_target(dev: *mut IDirect3DDevice9) {
     invalidate_shadow_render_targets();
@@ -1090,8 +904,14 @@ impl CameraDrawScope {
         let world_applied =
             transforms.apply(&camera.view, &camera.projection, &matrices.world, skip_identical);
         if !world_applied {
+            static FIRST_FAILURE: std::sync::Once = std::sync::Once::new();
+            FIRST_FAILURE.call_once(|| log_msg!("[CAMERA-PIPELINE] D3D9 rejected world camera transforms\n"));
             transforms.restore();
         } else {
+            static FIRST_WORLD_TRANSFORMS: std::sync::Once = std::sync::Once::new();
+            FIRST_WORLD_TRANSFORMS.call_once(|| {
+                log_msg!("[CAMERA-PIPELINE] D3D9 accepted world/view/projection before draw\n");
+            });
             WORLD_DRAWS_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
             set_world_camera_active(true);
             observe_world_fog_once(dev, frame_now);
@@ -1131,6 +951,8 @@ unsafe extern "system" fn hooked_draw_indexed_primitive(
     let _depth = DrawDepthScope::enter();
     let mut performance = RenderDrawSample::new(count);
     let mut dst = DrawDestination::default();
+    static FIRST_INDEXED_DRAW: std::sync::Once = std::sync::Once::new();
+    FIRST_INDEXED_DRAW.call_once(|| log_msg!("[HOOKS] HIT DrawIndexedPrimitive (active device)\n"));
     let world = is_world_draw(dev, prim_type, count, &mut dst, true);
     performance.classified(dev, world);
     if dst.shadow_ps != 0 {
@@ -1802,36 +1624,34 @@ pub unsafe fn install_hooks(dev: *mut IDirect3DDevice9) -> bool {
             &ORIG_DRAW_INDEXED_UP,
         ),
     ];
-    let mut created = Vec::with_capacity(5);
-    for &(index, detour, slot) in &specs {
+    let names = ["Reset", "DrawPrimitive", "DrawIndexedPrimitive", "DrawPrimitiveUP", "DrawIndexedPrimitiveUP"];
+    let mut created: Vec<(*mut c_void, &str, &AtomicPtr<c_void>)> = Vec::with_capacity(specs.len());
+    for ((index, detour, slot), name) in specs.into_iter().zip(names) {
         let address = *table.add(index);
         let mut orig: *mut c_void = std::ptr::null_mut();
-        let hr = MH_CreateHook(address, detour, &mut orig);
-        if hr != MH_OK {
-            log_msg!("[V24] CreateHook index={} failed={}\n", index, hr);
-            for addr in created {
+        if crate::ffi::minhook::create_tracked(name, address, detour, &mut orig) != MH_OK {
+            for (addr, _, original) in created {
                 MH_RemoveHook(addr);
+                original.store(std::ptr::null_mut(), Ordering::Release);
             }
+            log_msg!("[HOOKS] ROLLBACK D3D9 device detours after create failure\n");
             return false;
         }
         slot.store(orig, Ordering::Release);
-        created.push(address);
+        created.push((address, name, slot));
     }
-    let mut ok = true;
-    for &address in &created {
-        if MH_EnableHook(address) != MH_OK {
-            ok = false;
+    for &(address, name, _) in &created {
+        if crate::ffi::minhook::enable_tracked(name, address) != MH_OK {
+            for &(addr, _, original) in &created {
+                MH_DisableHook(addr);
+                MH_RemoveHook(addr);
+                original.store(std::ptr::null_mut(), Ordering::Release);
+            }
+            log_msg!("[HOOKS] ROLLBACK D3D9 device detours after enable failure\n");
+            return false;
         }
     }
-    if !ok {
-        for &address in &created {
-            MH_DisableHook(address);
-            MH_RemoveHook(address);
-        }
-        log_msg!("[V24] Hook enable failed; rolled back device hooks\n");
-        return false;
-    }
-    STATE.write().device_hooks = created.into_iter().map(|p| p as usize).collect();
+    STATE.write().device_hooks = created.into_iter().map(|(p, _, _)| p as usize).collect();
     HOOKS_INSTALLED.store(true, Ordering::Release);
     initialize_particle_probe(dev);
     let query_observation = initialize_submission_diagnostics(dev);

@@ -60,8 +60,8 @@ Cargo workspace (`Cargo.toml`) собирает два бинарника:
   - Lock-free теневое отслеживание RT0 и DepthStencil (убирает ~5 500–6 000 IPC-вызовов `GetRenderTarget` за кадр через 32-битный мост).
   - Троттлинг spin-wait цикла `IDirect3DQuery9::GetData` (`[Performance] ThrottleQueryGetData=1`) — снижает шторм запросов с ~80 000/кадр до `< 100`/кадр.
   - `VertexRangeGuard` (`FixVertexBufferRange`) и маршрутизация материалов (`texture_bridge`, `facade_glow`, `window_glow`, `vehicle_paint`, `vehicle_pbr`, `smoke_bridge`, `particle_*`, `vram_guard`).
-- **Перехваты движка `prototypeenginef.dll` с проверкой SHA-256:**
-  - Фиксированные RVA включаются **только** после проверки SHA-256 DLL (`18E42195...` или `D331BE20...`) и байтов пролога (`src/engine/identity.rs`).
+- **Перехваты движка `prototypeenginef.dll` по сигнатурам:**
+  - При запуске плагин ищет уникальные совпадения в исполняемых секциях PE и проверяет цели относительных вызовов, используемых обработкой видимости. Если сигнатуры для функции плагина не разрешились, эта функция отключается.
   - **Основная камера (`engine/main_camera.rs`):** перехват `ViewSetupRender`, `MainWorldRender` и `SetViewMatrix` для точного захвата матриц основной камеры (`V51-MAIN-VIEW`) с фолбэком восстановления из шейдерных констант.
   - **Видимость и Smart 360° (`engine/visibility.rs`):** перехваты проверки фрустума, occlusion, сферических тестов и создания задач видимости для контролируемой подачи геометрии вокруг камеры ради RT-теней, GI и отражений.
   - **Источники света движка (`engine/lights.rs`):** перехват `LightingManager::CollectFrameLights` через C-трамплин `__fastcall` с SEH-защитой; читает неотсечённые 360° объекты `pure3d::Light` напрямую из памяти движка (мировая позиция, векторы `forward`/`right`, цвет RGB, интенсивность, радиус затухания, внутренний и внешний углы прожектора).

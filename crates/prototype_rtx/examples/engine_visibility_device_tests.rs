@@ -2,14 +2,14 @@
 // DONT_RESOLVE_DLL_REFERENCES avoids starting the engine or loading a save.
 // Run with: cargo run --target i686-pc-windows-msvc --example engine_visibility_device_tests -- <path-to-prototypeenginef.dll>
 
-use prototype_rtx::engine::identity::{resolve_engine_layout, ENGINE_SHA256_D331};
+use prototype_rtx::engine::identity::{module_matches_sha256, resolve_engine_layout, ENGINE_SHA256_18E4, ENGINE_SHA256_D331};
 use prototype_rtx::engine::main_camera::{
     current_main_renderer_camera, install_main_renderer_camera, invalidate_main_renderer_camera,
 };
 use prototype_rtx::engine::visibility::{
     configure_engine_visibility, configure_smart360, engine_visibility_mode,
     install_engine_visibility_hooks, publish_engine_visibility_eye, report_engine_visibility,
-    toggle_engine_visibility,
+    set_world_camera_active, toggle_engine_visibility,
 };
 use prototype_rtx::ffi::minhook::{
     MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_Initialize, MH_RemoveHook, MH_Uninitialize,
@@ -1384,18 +1384,22 @@ fn main() -> ExitCode {
         if engine.is_null() {
             return ExitCode::from(3);
         }
-        let Some(layout) = resolve_engine_layout(engine) else {
+        let layout = resolve_engine_layout(engine);
+        let (Some(camera_rva), Some(visibility)) = (layout.camera_rva, layout.visibility) else {
             FreeLibrary(engine);
             return ExitCode::from(3);
         };
-        let rvas = if layout.sha256 == ENGINE_SHA256_D331 {
+        let rvas = if module_matches_sha256(engine, ENGINE_SHA256_D331) {
             &FIXTURE_D331
-        } else {
+        } else if module_matches_sha256(engine, ENGINE_SHA256_18E4) {
             &FIXTURE_18E4
+        } else {
+            FreeLibrary(engine);
+            return ExitCode::from(3);
         };
         MH_Initialize();
-        install_engine_visibility_hooks(engine);
-        if !install_main_renderer_camera(engine) {
+        install_engine_visibility_hooks(engine, &visibility);
+        if !install_main_renderer_camera(engine, camera_rva) {
             return ExitCode::from(4);
         }
         let base = engine as *mut u8;
@@ -1403,6 +1407,8 @@ fn main() -> ExitCode {
             println!("Queue fixture hooks failed");
             return ExitCode::from(4);
         }
+        // This fixture bypasses the D3D9 bridge that activates the world camera in game.
+        set_world_camera_active(true);
         let lighting_ok = run_lighting_preparation(base, rvas);
         let main_ok = run_main_renderer(base, rvas);
         let worker: VisibilityFn = std::mem::transmute(base.add(rvas.worker));
@@ -1411,6 +1417,7 @@ fn main() -> ExitCode {
             && lighting_ok
             && main_ok
             && mask_ok;
+        set_world_camera_active(false);
         MH_Uninitialize();
         FreeLibrary(engine);
         if ok {

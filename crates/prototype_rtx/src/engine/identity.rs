@@ -36,96 +36,107 @@ pub enum RemixBridgeIdentity {
     Unknown,
 }
 
-#[derive(Clone, Copy)]
+#[path = "pattern_scan.rs"]
+mod pattern_scan;
+
+include!("hook_patterns.rs");
+
+#[derive(Default)]
 pub struct EngineLayout {
-    pub sha256: &'static str,
-    pub main_view_rva: usize,
-    pub main_view_bytes: [u8; 8],
-    pub main_renderer_call_rva: usize,
-    pub main_renderer_call_bytes: [u8; 5],
-    pub visibility_rva: usize,
-    pub visibility_bytes: [u8; 11],
-    pub occlusion_rva: usize,
-    pub occlusion_bytes: [u8; 9],
-    pub sphere_rva: usize,
-    pub sphere_bytes: [u8; 10],
-    pub prep_call_a_rva: usize,
-    pub prep_call_a_bytes: [u8; 5],
-    pub prep_call_b_rva: usize,
-    pub prep_call_b_bytes: [u8; 5],
-    pub create_rva: usize,
-    pub create_bytes: [u8; 10],
-    pub renderer_call_a_rva: usize,
-    pub renderer_call_a_bytes: [u8; 5],
-    pub renderer_call_b_rva: usize,
-    pub renderer_call_b_bytes: [u8; 5],
-    pub combined_rva: usize,
-    pub combined_bytes: [u8; 10],
-    pub collect_frame_lights_rva: usize,
-    pub collect_frame_lights_bytes: [u8; 14],
+    pub camera_rva: Option<usize>,
+    pub d3d_device_slot_rva: Option<usize>,
+    pub visibility: Option<VisibilityLayout>,
+    pub collect_frame_lights_rva: Option<usize>,
 }
 
-pub static ENGINE_LAYOUT_18E4: EngineLayout = EngineLayout {
-    sha256: ENGINE_SHA256_18E4,
-    main_view_rva: 0x73ba80,
-    main_view_bytes: [0x83, 0xec, 0x6c, 0x53, 0x8b, 0x5c, 0x24, 0x74],
-    main_renderer_call_rva: 0x73bb6a,
-    main_renderer_call_bytes: [0xe8, 0x21, 0xad, 0xfc, 0xff],
-    visibility_rva: 0x705e50,
-    visibility_bytes: [0x83, 0xec, 0x1c, 0x55, 0x8b, 0x6c, 0x24, 0x24, 0x8b, 0x4d, 0x08],
-    occlusion_rva: 0x706450,
-    occlusion_bytes: [0x83, 0xec, 0x20, 0x53, 0x55, 0x56, 0x8b, 0xf1, 0x57],
-    sphere_rva: 0x6bc790,
-    sphere_bytes: [0x83, 0xec, 0x0c, 0x56, 0x8b, 0xf1, 0x8b, 0x4c, 0x24, 0x14],
-    prep_call_a_rva: 0x744ddf,
-    prep_call_a_bytes: [0xe8, 0xac, 0x79, 0xf7, 0xff],
-    prep_call_b_rva: 0x7452fa,
-    prep_call_b_bytes: [0xe8, 0x91, 0x74, 0xf7, 0xff],
-    create_rva: 0x706250,
-    create_bytes: [0x83, 0xec, 0x08, 0x56, 0x57, 0x83, 0xc8, 0xff, 0x8b, 0xf9],
-    renderer_call_a_rva: 0x73ece3,
-    renderer_call_a_bytes: [0xe8, 0x68, 0x75, 0xfc, 0xff],
-    renderer_call_b_rva: 0x789bf3,
-    renderer_call_b_bytes: [0xe8, 0x58, 0xc6, 0xf7, 0xff],
-    combined_rva: 0x706890,
-    combined_bytes: [0x83, 0xec, 0x08, 0x55, 0x56, 0x83, 0xc8, 0xff, 0x8b, 0xf1],
-    collect_frame_lights_rva: 0x6f6710,
-    collect_frame_lights_bytes: [
-        0xb8, 0x1c, 0x20, 0x00, 0x00, 0xe8, 0xb6, 0x89, 0x39, 0x00, 0x53, 0x55, 0x56, 0x8b,
-    ],
-};
+pub struct VisibilityLayout {
+    pub main_renderer_call_rva: usize,
+    pub visibility_rva: usize,
+    pub occlusion_rva: usize,
+    pub sphere_rva: usize,
+    pub prep_call_a_rva: usize,
+    pub prep_call_b_rva: usize,
+    pub create_rva: usize,
+    pub renderer_call_a_rva: usize,
+    pub renderer_call_b_rva: usize,
+    pub combined_rva: usize,
+}
 
-pub static ENGINE_LAYOUT_D331: EngineLayout = EngineLayout {
-    sha256: ENGINE_SHA256_D331,
-    main_view_rva: 0x754d50,
-    main_view_bytes: [0x83, 0xec, 0x6c, 0x53, 0x8b, 0x5c, 0x24, 0x74],
-    main_renderer_call_rva: 0x754e3a,
-    main_renderer_call_bytes: [0xe8, 0xf1, 0x3f, 0xfd, 0xff],
-    visibility_rva: 0x7283a0,
-    visibility_bytes: [0x83, 0xec, 0x24, 0x53, 0x8b, 0x5c, 0x24, 0x2c, 0x8b, 0x53, 0x14],
-    occlusion_rva: 0x7289f0,
-    occlusion_bytes: [0x83, 0xec, 0x20, 0x53, 0x55, 0x56, 0x8b, 0xf1, 0x57],
-    sphere_rva: 0x6dcd70,
-    sphere_bytes: [0x83, 0xec, 0x0c, 0x56, 0x8b, 0xf1, 0x8b, 0x4c, 0x24, 0x14],
-    prep_call_a_rva: 0x76dbef,
-    prep_call_a_bytes: [0xe8, 0x7c, 0xf1, 0xf6, 0xff],
-    prep_call_b_rva: 0x76e10a,
-    prep_call_b_bytes: [0xe8, 0x61, 0xec, 0xf6, 0xff],
-    create_rva: 0x7287d0,
-    create_bytes: [0x51, 0x53, 0x56, 0x57, 0x8b, 0xf9, 0x8d, 0x9f, 0xfc, 0x01],
-    renderer_call_a_rva: 0x767af3,
-    renderer_call_a_bytes: [0xe8, 0xd8, 0x0c, 0xfc, 0xff],
-    renderer_call_b_rva: 0x7b0f63,
-    renderer_call_b_bytes: [0xe8, 0x68, 0x78, 0xf7, 0xff],
-    combined_rva: 0x728e30,
-    combined_bytes: [0x51, 0x55, 0x56, 0x8b, 0xf1, 0x57, 0x8d, 0xbe, 0xfc, 0x01],
-    collect_frame_lights_rva: 0x718b30,
-    collect_frame_lights_bytes: [
-        0xb8, 0x1c, 0x20, 0x00, 0x00, 0xe8, 0x76, 0xf8, 0x36, 0x00, 0x53, 0x55, 0x56, 0x8b,
-    ],
-};
+/// Resolves the loaded x86 image before MinHook modifies any function prologue.
+///
+/// # Safety
+/// The module must remain mapped for the duration of the scan.
+pub unsafe fn resolve_engine_layout(module: HMODULE) -> EngineLayout {
+    let Some(matches) = pattern_scan::scan(module, &PATTERNS) else {
+        log_msg!("[ENGINE-SCAN] No readable executable PE32 sections\n");
+        return EngineLayout::default();
+    };
+    log_msg!(
+        "[ENGINE-SCAN] Matched {}/{} unique signatures (before CALL validation)\n",
+        matches.iter().flatten().count(),
+        PATTERNS.len(),
+    );
+    let [main_view, main_call, worker, occlusion, sphere, prep_a, prep_b, create, render_a, render_b, combined, lights, device_slot_writer] =
+        matches.as_slice()
+    else {
+        return EngineLayout::default();
+    };
 
-static ENGINE_LAYOUTS: [&EngineLayout; 2] = [&ENGINE_LAYOUT_18E4, &ENGINE_LAYOUT_D331];
+    // A CALL signature covers its five bytes. Confirm that the wildcarded rel32
+    // reaches the corresponding resolved function before using its return address.
+    let calls = |call: Option<usize>, target: Option<usize>| match (call, target) {
+        (Some(call), Some(target)) => {
+            let instruction = (module as *const u8).wrapping_add(call);
+            let displacement = unsafe { instruction.add(1).cast::<i32>().read_unaligned() };
+            (call + 5).checked_add_signed(i32::from_le(displacement) as isize) == Some(target)
+        }
+        _ => false,
+    };
+    let main_call_valid = calls(*main_call, *combined);
+    let visibility = (|| {
+        let layout = VisibilityLayout {
+            main_renderer_call_rva: (*main_call)?,
+            visibility_rva: (*worker)?,
+            occlusion_rva: (*occlusion)?,
+            sphere_rva: (*sphere)?,
+            prep_call_a_rva: (*prep_a)?,
+            prep_call_b_rva: (*prep_b)?,
+            create_rva: (*create)?,
+            renderer_call_a_rva: (*render_a)?,
+            renderer_call_b_rva: (*render_b)?,
+            combined_rva: (*combined)?,
+        };
+        if main_call_valid
+            && calls(*prep_a, *sphere)
+            && calls(*prep_b, *sphere)
+            && calls(*render_a, *create)
+            && calls(*render_b, *create)
+        {
+            return Some(layout);
+        }
+        log_msg!("[ENGINE-SCAN] Visibility CALL target mismatch\n");
+        None
+    })();
+    let d3d_device_slot_rva = device_slot_writer.and_then(|writer| {
+        // 89 0D imm32 writes the COM pointer received through CreateDevice's out parameter.
+        const ABSOLUTE_OPERAND: usize = 27;
+        let operand = (module as *const u8).wrapping_add(writer + ABSOLUTE_OPERAND);
+        let address = unsafe { operand.cast::<u32>().read_unaligned() } as usize;
+        if !pattern_scan::writable_image_cell(module, address) {
+            log_msg!("[ENGINE-SCAN] D3D9 device slot {:#X} is not writable image data\n", address);
+            return None;
+        }
+        let rva = address - module as usize;
+        log_msg!("[ENGINE-SCAN] D3D9 device slot decoded at RVA {:#X}\n", rva);
+        Some(rva)
+    });
+    EngineLayout {
+        d3d_device_slot_rva,
+        camera_rva: main_view.filter(|_| main_call_valid),
+        visibility,
+        collect_frame_lights_rva: *lights,
+    }
+}
 
 fn read_module_sha256(module: HMODULE) -> Option<(u64, String)> {
     let mut path = [0u16; 260];
@@ -146,7 +157,7 @@ fn read_module_sha256(module: HMODULE) -> Option<(u64, String)> {
         )
     };
     if file == INVALID_HANDLE_VALUE {
-        log_msg!("[V22-ENGINE] Cannot read DLL fingerprint; fixed offsets disabled\n");
+        log_msg!("[V22-ENGINE] Cannot read DLL fingerprint\n");
         return None;
     }
 
@@ -156,12 +167,25 @@ fn read_module_sha256(module: HMODULE) -> Option<(u64, String)> {
     let mut hash: BCRYPT_HASH_HANDLE = std::ptr::null_mut();
     if ok {
         ok = unsafe {
-            BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0)
+            BCryptOpenAlgorithmProvider(
+                &mut algorithm,
+                BCRYPT_SHA256_ALGORITHM,
+                std::ptr::null(),
+                0,
+            )
         } >= 0;
     }
     if ok {
         ok = unsafe {
-            BCryptCreateHash(algorithm, &mut hash, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0)
+            BCryptCreateHash(
+                algorithm,
+                &mut hash,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                0,
+            )
         } >= 0;
     }
 
@@ -226,29 +250,6 @@ pub fn module_matches_sha256(module: HMODULE, expected: &str) -> bool {
             false
         }
     }
-}
-
-pub fn resolve_engine_layout(module: HMODULE) -> Option<&'static EngineLayout> {
-    match read_module_sha256(module) {
-        Some((size, hex)) => {
-            let found = ENGINE_LAYOUTS.iter().copied().find(|l| l.sha256 == hex);
-            log_msg!(
-                "[V22-IDENTITY] size={} sha256={} matched={}\n",
-                size,
-                hex.as_str(),
-                found.is_some() as i32
-            );
-            found
-        }
-        None => {
-            log_msg!("[V22-IDENTITY] size=0 sha256=unavailable matched=0\n");
-            None
-        }
-    }
-}
-
-pub fn is_verified_engine(module: HMODULE) -> bool {
-    module_matches_sha256(module, ENGINE_SHA256_D331)
 }
 
 /// Identifies a loaded Remix Plus `d3d9.dll` bridge by verified SHA-256 first, with a safe

@@ -60,8 +60,8 @@ Loaded via Ultimate ASI Loader (`binkw32.dll` -> `binkw32Hooked.dll`), `DllMain`
   - Lock-free RT0 / DepthStencil shadow state tracking (avoiding ~5,500–6,000/frame `GetRenderTarget` IPC calls over the 32-bit Remix bridge).
   - `IDirect3DQuery9::GetData` spin-wait throttling (`[Performance] ThrottleQueryGetData=1`), cutting query spam from ~80,000/frame to `< 100`/frame.
   - `VertexRangeGuard` (`FixVertexBufferRange`) and material routing (`texture_bridge`, `facade_glow`, `window_glow`, `vehicle_paint`, `vehicle_pbr`, `smoke_bridge`, `particle_*`, `vram_guard`).
-- **SHA-256-Guarded Engine Hooks (`prototypeenginef.dll`):**
-  - Fixed engine RVAs are enabled **only** after verifying the DLL SHA-256 (`18E42195...` or `D331BE20...`) and prologue bytes (`src/engine/identity.rs`).
+- **Signature-based engine hooks (`prototypeenginef.dll`):**
+  - The plugin resolves unique byte patterns in executable PE sections at startup and checks the destinations of the relative calls used by visibility. A feature with unresolved signatures stays disabled.
   - **Main Camera (`engine/main_camera.rs`):** intercepts `ViewSetupRender`, `MainWorldRender`, and `SetViewMatrix` to capture verified main-scene matrices (`V51-MAIN-VIEW`), with per-draw shader constant recovery fallback.
   - **Visibility & Smart 360° (`engine/visibility.rs`):** hooks frustum visibility, occlusion testing, sphere tests, and visibility task creation to supply bounded 360° behind-camera geometry for ray-traced shadows, GI, and reflections.
   - **Engine Lights (`engine/lights.rs`):** hooks `LightingManager::CollectFrameLights` via C `__fastcall` SEH trampoline to extract unculled 360° `pure3d::Light` entries directly from engine memory (world position, forward/right vectors, RGB color, intensity, attenuation range, inner/outer spot cone angles).

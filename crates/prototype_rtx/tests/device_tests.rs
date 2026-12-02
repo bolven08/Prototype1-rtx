@@ -27,7 +27,7 @@ use prototype_rtx::bridge::vertex_range_guard::{
 };
 use prototype_rtx::bridge::window_glow::{report_window_glow, reset_window_glow, WindowGlowDraw};
 use prototype_rtx::engine::identity::{
-    identify_remix_bridge, resolve_engine_layout, RemixBridgeIdentity, ENGINE_SHA256_18E4,
+    identify_remix_bridge, module_matches_sha256, resolve_engine_layout, RemixBridgeIdentity, ENGINE_SHA256_18E4,
     ENGINE_SHA256_D331,
 };
 use prototype_rtx::ffi::remix_api::RemixApiExtensions;
@@ -1892,11 +1892,14 @@ fn vertex_range_guard_device() {
 }
 
 #[test]
-fn live_engine_and_bridge_abi_verification() {
+fn live_engine_hook_signatures() {
     set_log_to_stdout(true);
-    let engine_path = r"E:\Prototype (2009)\Prototype\prototypeenginef.dll";
-    let bridge_path = r"E:\Prototype (2009)\Prototype\d3d9.dll";
-    if !std::path::Path::new(engine_path).exists() || !std::path::Path::new(bridge_path).exists() {
+    let engine_path = std::env::var("PROTOTYPE_ENGINE_TEST_DLL").unwrap_or_else(|_| {
+        String::from(r"E:\Prototype (2009)\Prototype\prototypeenginef.dll")
+    });
+    if std::env::var_os("PROTOTYPE_ENGINE_TEST_DLL").is_none()
+        && !std::path::Path::new(&engine_path).exists()
+    {
         return;
     }
 
@@ -1908,35 +1911,39 @@ fn live_engine_and_bridge_abi_verification() {
             DONT_RESOLVE_DLL_REFERENCES,
         );
         assert!(!h_eng.is_null(), "Failed to map live prototypeenginef.dll");
-        let layout = resolve_engine_layout(h_eng).expect("Live prototypeenginef.dll SHA-256 must match");
-        assert!(
-            layout.sha256 == ENGINE_SHA256_18E4 || layout.sha256 == ENGINE_SHA256_D331,
-            "Unexpected verified engine sha256: {}",
-            layout.sha256
-        );
-        let base = h_eng as *const u8;
-        let check = |rva: usize, expected: &[u8], name: &str| {
-            let actual = std::slice::from_raw_parts(base.add(rva), expected.len());
-            assert_eq!(actual, expected, "Prologue mismatch for {name} at rva={rva:#X}");
+        let layout = resolve_engine_layout(h_eng);
+        let visibility = layout.visibility.expect("Engine visibility signatures and calls must match");
+        let actual = [
+            layout.camera_rva.expect("Engine camera signatures must match"),
+            visibility.main_renderer_call_rva, visibility.visibility_rva, visibility.occlusion_rva,
+            visibility.sphere_rva, visibility.prep_call_a_rva, visibility.prep_call_b_rva,
+            visibility.create_rva, visibility.renderer_call_a_rva, visibility.renderer_call_b_rva,
+            visibility.combined_rva, layout.collect_frame_lights_rva.expect("Frame lights must match"),
+        ];
+        let expected = if module_matches_sha256(h_eng, ENGINE_SHA256_18E4) {
+            Some([0x73ba80, 0x73bb6a, 0x705e50, 0x706450, 0x6bc790, 0x744ddf, 0x7452fa, 0x706250,
+             0x73ece3, 0x789bf3, 0x706890, 0x6f6710])
+        } else if module_matches_sha256(h_eng, ENGINE_SHA256_D331) {
+            Some([0x754d50, 0x754e3a, 0x7283a0, 0x7289f0, 0x6dcd70, 0x76dbef, 0x76e10a, 0x7287d0,
+             0x767af3, 0x7b0f63, 0x728e30, 0x718b30])
+        } else {
+            None
         };
-        check(layout.main_view_rva, &layout.main_view_bytes, "main_view");
-        check(layout.main_renderer_call_rva, &layout.main_renderer_call_bytes, "main_renderer_call");
-        check(layout.visibility_rva, &layout.visibility_bytes, "visibility");
-        check(layout.occlusion_rva, &layout.occlusion_bytes, "occlusion");
-        check(layout.sphere_rva, &layout.sphere_bytes, "sphere");
-        check(layout.prep_call_a_rva, &layout.prep_call_a_bytes, "prep_call_a");
-        check(layout.prep_call_b_rva, &layout.prep_call_b_bytes, "prep_call_b");
-        check(layout.create_rva, &layout.create_bytes, "create");
-        check(layout.renderer_call_a_rva, &layout.renderer_call_a_bytes, "renderer_call_a");
-        check(layout.renderer_call_b_rva, &layout.renderer_call_b_bytes, "renderer_call_b");
-        check(layout.combined_rva, &layout.combined_bytes, "combined");
-        check(
-            layout.collect_frame_lights_rva,
-            &layout.collect_frame_lights_bytes,
-            "collect_frame_lights",
-        );
+        if let Some(expected) = expected {
+            assert_eq!(actual, expected);
+        }
         FreeLibrary(h_eng);
+    }
+}
 
+#[test]
+fn live_bridge_abi_verification() {
+    set_log_to_stdout(true);
+    let bridge_path = r"E:\Prototype (2009)\Prototype\d3d9.dll";
+    if !std::path::Path::new(bridge_path).exists() {
+        return;
+    }
+    unsafe {
         let br_c = std::ffi::CString::new(bridge_path).unwrap();
         let h_br = LoadLibraryExA(
             br_c.as_ptr() as *const u8,

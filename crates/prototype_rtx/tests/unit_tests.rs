@@ -62,7 +62,7 @@ use prototype_rtx::policy::vertex_range_policy::{
     strip_color0_from_declaration, BoundStreamInfo, CheckedDeclElement, VertexRangeCheck,
 };
 use prototype_rtx::engine::identity::{
-    ENGINE_LAYOUT_18E4, ENGINE_LAYOUT_D331, REMIX_BRIDGE_V1_SHA256, REMIX_BRIDGE_V2_0_0_SHA256,
+    REMIX_BRIDGE_V1_SHA256, REMIX_BRIDGE_V2_0_0_SHA256,
     REMIX_BRIDGE_V2_0_0_SIZE, RemixBridgeIdentity,
 };
 use prototype_rtx::ffi::remix_api::{
@@ -2364,12 +2364,6 @@ fn v58_remix_api_abi_and_ini_parsing() {
     assert!(!caps_v2.retained);
     assert!(!caps_v2.host_settings);
     assert!(!caps_v2.mem_pressure);
-
-    // Verified CollectFrameLights RVAs on both supported prototypeenginef.dll builds.
-    assert_eq!(ENGINE_LAYOUT_18E4.collect_frame_lights_rva, 0x6f6710);
-    assert_eq!(ENGINE_LAYOUT_D331.collect_frame_lights_rva, 0x718b30);
-    assert_eq!(ENGINE_LAYOUT_18E4.collect_frame_lights_bytes[0], 0xb8);
-    assert_eq!(ENGINE_LAYOUT_D331.collect_frame_lights_bytes[0], 0xb8);
 
     // `[RemixApi]` INI parser + clamping/sanitization tests.
     let ini = r#"

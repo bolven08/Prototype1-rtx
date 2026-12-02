@@ -1,6 +1,6 @@
 use crate::bridge::sun_bridge::current_sun_pose;
-use crate::engine::identity::resolve_engine_layout;
-use crate::ffi::minhook::{MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_RemoveHook, MH_OK};
+use crate::engine::identity::VisibilityLayout;
+use crate::ffi::minhook::{MH_DisableHook, MH_RemoveHook, MH_OK};
 use crate::ffi::seh::{
     proto_hook_create_combined_visibility, proto_hook_create_visibility,
     proto_hook_lighting_sphere, seh_try,
@@ -1324,15 +1324,13 @@ pub fn engine_visibility_frame() {
     }
 }
 
-pub fn install_engine_visibility_hooks(engine: HMODULE) {
-    if engine.is_null() || INSTALLED.load(Ordering::Relaxed) {
-        return;
+/// # Safety
+/// The engine must remain loaded and the RVAs must come from resolving this image
+/// before its game code was patched.
+pub unsafe fn install_engine_visibility_hooks(engine: HMODULE, layout: &VisibilityLayout) -> bool {
+    if engine.is_null() || INSTALLED.load(Ordering::Acquire) {
+        return INSTALLED.load(Ordering::Acquire);
     }
-    let Some(layout) = resolve_engine_layout(engine) else {
-        log_msg!("[V24-CULL] Unsupported engine SHA256; native culling unchanged\n");
-        return;
-    };
-
     let base = engine as *const u8;
     unsafe {
         let a = base.add(layout.visibility_rva) as *mut c_void;
@@ -1341,30 +1339,9 @@ pub fn install_engine_visibility_hooks(engine: HMODULE) {
         let d = base.add(layout.create_rva) as *mut c_void;
         let e = base.add(layout.combined_rva) as *mut c_void;
 
-        let check = |ptr: *const u8, expected: &[u8]| {
-            std::slice::from_raw_parts(ptr, expected.len()) == expected
-        };
-        if !check(a as *const u8, &layout.visibility_bytes)
-            || !check(b as *const u8, &layout.occlusion_bytes)
-            || !check(c as *const u8, &layout.sphere_bytes)
-            || !check(base.add(layout.prep_call_a_rva), &layout.prep_call_a_bytes)
-            || !check(base.add(layout.prep_call_b_rva), &layout.prep_call_b_bytes)
-            || !check(d as *const u8, &layout.create_bytes)
-            || !check(base.add(layout.renderer_call_a_rva), &layout.renderer_call_a_bytes)
-            || !check(base.add(layout.renderer_call_b_rva), &layout.renderer_call_b_bytes)
-            || !check(e as *const u8, &layout.combined_bytes)
-            || !check(
-                base.add(layout.main_renderer_call_rva),
-                &layout.main_renderer_call_bytes,
-            )
-        {
-            log_msg!("[V24-CULL] Entry signature mismatch; disabled\n");
-            return;
-        }
-
         let mut freq: i64 = 0;
         if QueryPerformanceFrequency(&mut freq) == 0 || freq <= 0 {
-            return;
+            return false;
         }
         CLOCK_FREQUENCY.store(freq, Ordering::Relaxed);
 
@@ -1375,30 +1352,30 @@ pub fn install_engine_visibility_hooks(engine: HMODULE) {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        if MH_CreateHook(a, visibility_hook as *mut c_void, &mut oa) != MH_OK {
-            return;
+        if crate::ffi::minhook::create_tracked("Visibility worker", a, visibility_hook as *mut c_void, &mut oa) != MH_OK {
+            return false;
         }
-        if MH_CreateHook(b, occlusion_hook as *mut c_void, &mut ob) != MH_OK {
+        if crate::ffi::minhook::create_tracked("Occlusion", b, occlusion_hook as *mut c_void, &mut ob) != MH_OK {
             MH_RemoveHook(a);
-            return;
+            return false;
         }
-        if MH_CreateHook(c, proto_hook_lighting_sphere as *mut c_void, &mut oc) != MH_OK {
+        if crate::ffi::minhook::create_tracked("Lighting sphere", c, proto_hook_lighting_sphere as *mut c_void, &mut oc) != MH_OK {
             MH_RemoveHook(a);
             MH_RemoveHook(b);
-            return;
+            return false;
         }
-        if MH_CreateHook(d, proto_hook_create_visibility as *mut c_void, &mut od) != MH_OK {
+        if crate::ffi::minhook::create_tracked("Create visibility", d, proto_hook_create_visibility as *mut c_void, &mut od) != MH_OK {
             MH_RemoveHook(a);
             MH_RemoveHook(b);
             MH_RemoveHook(c);
-            return;
+            return false;
         }
-        if MH_CreateHook(e, proto_hook_create_combined_visibility as *mut c_void, &mut oe) != MH_OK {
+        if crate::ffi::minhook::create_tracked("Create combined visibility", e, proto_hook_create_combined_visibility as *mut c_void, &mut oe) != MH_OK {
             MH_RemoveHook(a);
             MH_RemoveHook(b);
             MH_RemoveHook(c);
             MH_RemoveHook(d);
-            return;
+            return false;
         }
 
         ORIG_VISIBILITY.store(oa, Ordering::Release);
@@ -1422,17 +1399,17 @@ pub fn install_engine_visibility_hooks(engine: HMODULE) {
             Ordering::Relaxed,
         );
 
-        if MH_EnableHook(c) != MH_OK
-            || MH_EnableHook(d) != MH_OK
-            || MH_EnableHook(e) != MH_OK
-            || MH_EnableHook(a) != MH_OK
-            || MH_EnableHook(b) != MH_OK
+        if crate::ffi::minhook::enable_tracked("Lighting sphere", c) != MH_OK
+            || crate::ffi::minhook::enable_tracked("Create visibility", d) != MH_OK
+            || crate::ffi::minhook::enable_tracked("Create combined visibility", e) != MH_OK
+            || crate::ffi::minhook::enable_tracked("Visibility worker", a) != MH_OK
+            || crate::ffi::minhook::enable_tracked("Occlusion", b) != MH_OK
         {
             for target in [a, b, c, d, e] {
                 MH_DisableHook(target);
                 MH_RemoveHook(target);
             }
-            return;
+            return false;
         }
 
         INSTALLED.store(true, Ordering::Release);
@@ -1440,6 +1417,7 @@ pub fn install_engine_visibility_hooks(engine: HMODULE) {
             "[V41-CULL] Verified main combined + alternate renderer task creation, frustum/occlusion/light preparation ready. F6: Native (0) <-> Smart 360 (4); initial mode={}\n",
             MODE.load(Ordering::Relaxed)
         );
+        true
     }
 }
 

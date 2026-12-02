@@ -20,11 +20,11 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{BOOL, FALSE, HMODULE, HWND, POINT, RECT, TRUE};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetWindowThreadProcessId, LoadCursorW, PostMessageW, SetCursor,
+    GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, IsIconic, GetWindowThreadProcessId, LoadCursorW, PostMessageW, SetCursor,
     IDC_ARROW, WM_APP,
 };
 
@@ -115,6 +115,7 @@ static ORIG_DI_GET_DEVICE_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::nul
 
 static TRACKED_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static WND_OWNER_TID: AtomicU32 = AtomicU32::new(0);
+static SAVED_CLIP: crate::sync::SrwLock<Option<RECT>> = crate::sync::SrwLock::new(None);
 static CURSOR_VISIBLE_APPLIED: AtomicBool = AtomicBool::new(false);
 static ADDED_SHOW_CURSOR_COUNT: AtomicI32 = AtomicI32::new(0);
 static VIRTUAL_GAME_CURSOR_COUNT: AtomicI32 = AtomicI32::new(-1);
@@ -539,6 +540,8 @@ pub unsafe fn sync_cursor_state_on_wnd_thread() {
     let currently_applied = CURSOR_VISIBLE_APPLIED.load(Ordering::Acquire);
     if want_visible {
         if !currently_applied {
+            let mut rect: RECT = std::mem::zeroed();
+            *SAVED_CLIP.write() = (GetClipCursor(&mut rect) != 0).then_some(rect);
             call_orig_clip_cursor(std::ptr::null());
             let mut added = 0i32;
             loop {
@@ -555,10 +558,46 @@ pub unsafe fn sync_cursor_state_on_wnd_thread() {
         apply_overlay_arrow_cursor();
     } else if currently_applied {
         CURSOR_VISIBLE_APPLIED.store(false, Ordering::Release);
+        let saved = SAVED_CLIP.write().take();
+        if GetForegroundWindow() == TRACKED_HWND.load(Ordering::Acquire) {
+            if let Some(rect) = saved { call_orig_clip_cursor(&rect); }
+        }
         let added = ADDED_SHOW_CURSOR_COUNT.swap(0, Ordering::AcqRel);
         for _ in 0..added.clamp(0, 32) {
             let _ = call_orig_show_cursor(FALSE);
         }
+    }
+}
+
+/// Keep a foreground, borderless fullscreen game on its monitor.
+/// Focus changes and the overlay retain control over cursor release.
+pub unsafe fn confine_fullscreen_cursor() {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let hwnd = TRACKED_HWND.load(Ordering::Acquire);
+    if hwnd.is_null() || INPUT_BLOCKED.load(Ordering::Acquire)
+        || GetForegroundWindow() != hwnd || IsIconic(hwnd) != 0 {
+        return;
+    }
+    let mut rect: RECT = std::mem::zeroed();
+    let mut origin = POINT { x: 0, y: 0 };
+    let mut end = POINT { x: 0, y: 0 };
+    if GetClientRect(hwnd, &mut rect) == 0 { return; }
+    end.x = rect.right;
+    end.y = rect.bottom;
+    if ClientToScreen(hwnd, &mut origin) == 0 || ClientToScreen(hwnd, &mut end) == 0 { return; }
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 { return; }
+    let bounds = info.rcMonitor;
+    if origin.x > bounds.left || origin.y > bounds.top || end.x < bounds.right || end.y < bounds.bottom {
+        return;
+    }
+    let mut current: RECT = std::mem::zeroed();
+    if GetClipCursor(&mut current) != 0
+        && (current.left != bounds.left || current.top != bounds.top
+            || current.right != bounds.right || current.bottom != bounds.bottom) {
+        call_orig_clip_cursor(&bounds);
     }
 }
 

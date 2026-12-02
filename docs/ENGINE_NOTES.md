@@ -8,7 +8,7 @@ It is intended for RTX Remix developers, DXVK-Remix contributors, and reverse en
 
 ## 1. Verified Binary Fingerprints & Engine RVA Map
 
-All fixed-offset engine hooks in `crates/prototype_rtx/src/engine/` are strictly gated by **SHA-256 verification** of `prototypeenginef.dll` **and** exact prologue byte checks (`crates/prototype_rtx/src/engine/identity.rs`). If a binary does not match, engine-level hooks stay disabled and the plugin degrades safely to pure D3D9 interception.
+Engine hooks resolve masked byte signatures in the executable sections of the loaded `prototypeenginef.dll` before MinHook patches code. Each signature must identify one site, and the five relative calls used for visibility must point to their resolved functions. Camera, visibility and frame lights are enabled independently when their required sites resolve. The hashes and RVAs below identify reference binaries used to verify the patterns. Run the `live_engine_hook_signatures` device test with `PROTOTYPE_ENGINE_TEST_DLL` set to the DLL path to check a mapped image.
 
 ### Verified `prototypeenginef.dll` Builds
 

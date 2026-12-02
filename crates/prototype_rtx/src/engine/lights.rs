@@ -31,9 +31,8 @@
 //   +0x210 *const u8   light_extra (optional polymorphic UserData*; f32 diffuse_mult at [extra + 0x0C])
 
 use crate::bridge::remix_api_client::remix_api_config;
-use crate::engine::identity::resolve_engine_layout;
 use crate::engine::visibility::is_smart360_active;
-use crate::ffi::minhook::{MH_CreateHook, MH_EnableHook, MH_RemoveHook, MH_OK};
+use crate::ffi::minhook::{MH_RemoveHook, MH_OK};
 use crate::ffi::seh::{proto_hook_collect_frame_lights, seh_try};
 use crate::log_msg;
 use crate::policy::api_lights_policy::{EngineLightType, RawEngineLight};
@@ -441,30 +440,18 @@ pub unsafe extern "C" fn proto_rust_collect_frame_lights(
     }
 }
 
-pub fn install_engine_lights_hook(engine: HMODULE) -> bool {
+/// # Safety
+/// The engine must remain loaded and the RVAs must come from resolving this image
+/// before its game code was patched.
+pub unsafe fn install_engine_lights_hook(engine: HMODULE, rva: usize) -> bool {
     if engine.is_null() || INSTALLED.load(Ordering::Acquire) {
         return INSTALLED.load(Ordering::Acquire);
     }
-    let Some(layout) = resolve_engine_layout(engine) else {
-        log_msg!("[V58-LIGHTS] Unsupported engine SHA256; direct engine light hook disabled\n");
-        return false;
-    };
-    let base = engine as *const u8;
     unsafe {
-        let target = base.add(layout.collect_frame_lights_rva) as *mut c_void;
-        let actual = std::slice::from_raw_parts(
-            target as *const u8,
-            layout.collect_frame_lights_bytes.len(),
-        );
-        if actual != layout.collect_frame_lights_bytes {
-            log_msg!(
-                "[V58-LIGHTS] CollectFrameLights prologue mismatch at rva={:#X}; disabled\n",
-                layout.collect_frame_lights_rva
-            );
-            return false;
-        }
+        let target = (engine as *const u8).add(rva) as *mut c_void;
         let mut orig: *mut c_void = std::ptr::null_mut();
-        let status = MH_CreateHook(
+        let status = crate::ffi::minhook::create_tracked(
+            "CollectFrameLights",
             target,
             proto_hook_collect_frame_lights as *mut c_void,
             &mut orig,
@@ -474,7 +461,7 @@ pub fn install_engine_lights_hook(engine: HMODULE) -> bool {
             return false;
         }
         ORIG_COLLECT_FRAME_LIGHTS.store(orig, Ordering::Release);
-        if MH_EnableHook(target) != MH_OK {
+        if crate::ffi::minhook::enable_tracked("CollectFrameLights", target) != MH_OK {
             MH_RemoveHook(target);
             ORIG_COLLECT_FRAME_LIGHTS.store(std::ptr::null_mut(), Ordering::Release);
             log_msg!("[V58-LIGHTS] MH_EnableHook failed\n");
@@ -484,7 +471,7 @@ pub fn install_engine_lights_hook(engine: HMODULE) -> bool {
         log_msg!(
             "[V58-LIGHTS] Hooked LightingManager::CollectFrameLights at {:p} (rva={:#X})\n",
             target,
-            layout.collect_frame_lights_rva
+            rva
         );
         true
     }

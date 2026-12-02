@@ -22,6 +22,7 @@ pub const MH_ERROR_FUNCTION_NOT_FOUND: MH_STATUS = 12;
 pub const MH_ALL_HOOKS: *mut c_void = std::ptr::null_mut();
 
 extern "system" {
+    fn MH_StatusToString(status: MH_STATUS) -> *const std::ffi::c_char;
     pub fn MH_Initialize() -> MH_STATUS;
     pub fn MH_Uninitialize() -> MH_STATUS;
     pub fn MH_CreateHook(
@@ -32,4 +33,27 @@ extern "system" {
     pub fn MH_RemoveHook(p_target: *mut c_void) -> MH_STATUS;
     pub fn MH_EnableHook(p_target: *mut c_void) -> MH_STATUS;
     pub fn MH_DisableHook(p_target: *mut c_void) -> MH_STATUS;
+}
+
+pub(crate) fn report_stage(name: &str, stage: &str, address: *mut c_void, status: MH_STATUS) {
+    let status_name = unsafe { std::ffi::CStr::from_ptr(MH_StatusToString(status)) }
+        .to_string_lossy();
+    crate::log_msg!("[HOOKS] {} {} at {:p}: {} ({})\n", stage, name, address, status_name, status);
+}
+
+pub(crate) unsafe fn create_tracked(
+    name: &str,
+    target: *mut c_void,
+    detour: *mut c_void,
+    original: *mut *mut c_void,
+) -> MH_STATUS {
+    let status = MH_CreateHook(target, detour, original);
+    report_stage(name, "CREATE", target, status);
+    status
+}
+
+pub(crate) unsafe fn enable_tracked(name: &str, target: *mut c_void) -> MH_STATUS {
+    let status = MH_EnableHook(target);
+    report_stage(name, "ENABLE", target, status);
+    status
 }

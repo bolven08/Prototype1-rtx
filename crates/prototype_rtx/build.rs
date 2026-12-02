@@ -30,6 +30,7 @@ fn main() {
         .warnings(false)
         .compile("prototype_rtx_native");
 
+    println!("cargo:rerun-if-env-changed=DXSDK_DIR");
     let dxsdk_dir = env::var("DXSDK_DIR")
         .unwrap_or_else(|_| r"C:\Program Files (x86)\Microsoft DirectX SDK (June 2010)".to_string());
     let dxsdk_lib = PathBuf::from(dxsdk_dir).join("Lib").join("x86");

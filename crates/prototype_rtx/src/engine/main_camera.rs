@@ -1,7 +1,6 @@
 use crate::bridge::render_performance::{FrameRegion, RenderFrameRegion};
-use crate::engine::identity::resolve_engine_layout;
 use crate::engine::visibility::publish_engine_visibility_eye;
-use crate::ffi::minhook::{MH_CreateHook, MH_EnableHook, MH_RemoveHook, MH_OK};
+use crate::ffi::minhook::{MH_RemoveHook, MH_OK};
 use crate::ffi::seh::seh_try;
 use crate::log_msg;
 use crate::math::camera_math::RecoveredCamera;
@@ -107,7 +106,9 @@ unsafe extern "stdcall" fn render_main_view(context: *mut c_void, flag: u8) {
         REVISION.fetch_add(1, Ordering::Release);
     }
     if let Some(cam) = camera {
-        PUBLISHED.fetch_add(1, Ordering::Relaxed);
+        if PUBLISHED.fetch_add(1, Ordering::Relaxed) == 0 {
+            log_msg!("[HOOKS] HIT engine main view: valid camera published\n");
+        }
         // Publish engine eye immediately so visibility tasks on the very same frame have a fresh
         // camera timestamp (prevents stale/unknown `cameraAge=4294967295` during scene entry).
         let v = &cam.view.m;
@@ -120,8 +121,11 @@ unsafe extern "stdcall" fn render_main_view(context: *mut c_void, flag: u8) {
             -(tx * v[2][0] + ty * v[2][1] + tz * v[2][2]),
         ];
         let _ = publish_engine_visibility_eye(&eye);
+        crate::recover_device_on_world_render();
     } else {
-        REJECTED.fetch_add(1, Ordering::Relaxed);
+        if REJECTED.fetch_add(1, Ordering::Relaxed) == 0 {
+            log_msg!("[HOOKS] HIT engine main view: camera sample rejected\n");
+        }
     }
     let orig = ORIGINAL_RENDER_VIEW.load(Ordering::Acquire);
     if !orig.is_null() {
@@ -131,34 +135,25 @@ unsafe extern "stdcall" fn render_main_view(context: *mut c_void, flag: u8) {
     }
 }
 
-pub fn install_main_renderer_camera(engine: HMODULE) -> bool {
+/// # Safety
+/// The engine must remain loaded and the RVAs must come from resolving this image
+/// before its game code was patched.
+pub unsafe fn install_main_renderer_camera(engine: HMODULE, camera_rva: usize) -> bool {
     if engine.is_null() {
         return false;
     }
-    let Some(layout) = resolve_engine_layout(engine) else {
-        return false;
-    };
-    let base = engine as *const u8;
     unsafe {
-        let target = base.add(layout.main_view_rva) as *mut c_void;
-        if std::slice::from_raw_parts(target as *const u8, layout.main_view_bytes.len())
-            != layout.main_view_bytes
-            || std::slice::from_raw_parts(
-                base.add(layout.main_renderer_call_rva),
-                layout.main_renderer_call_bytes.len(),
-            ) != layout.main_renderer_call_bytes
-        {
-            return false;
-        }
+        let target = (engine as *const u8).add(camera_rva) as *mut c_void;
         let mut orig: *mut c_void = std::ptr::null_mut();
-        if MH_CreateHook(target, render_main_view as *mut c_void, &mut orig) != MH_OK {
+        if crate::ffi::minhook::create_tracked("Engine main view", target, render_main_view as *mut c_void, &mut orig) != MH_OK {
             return false;
         }
         ORIGINAL_RENDER_VIEW.store(orig, Ordering::Release);
-        if MH_EnableHook(target) == MH_OK {
+        if crate::ffi::minhook::enable_tracked("Engine main view", target) == MH_OK {
             return true;
         }
         MH_RemoveHook(target);
+        ORIGINAL_RENDER_VIEW.store(std::ptr::null_mut(), Ordering::Release);
         false
     }
 }

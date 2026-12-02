@@ -5,8 +5,10 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+use windows_sys::Win32::System::Console::{AllocConsole, SetConsoleTitleW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameA;
 
+static CONSOLE_OUTPUT: SrwLock<Option<File>> = SrwLock::new(None);
 static LOG_FILE: SrwLock<Option<File>> = SrwLock::new(None);
 static LOG_INIT_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static LOG_TO_STDOUT: AtomicBool = AtomicBool::new(false);
@@ -16,11 +18,36 @@ pub fn set_log_to_stdout(enabled: bool) {
     LOG_TO_STDOUT.store(enabled, Ordering::Relaxed);
 }
 
+/// Opens a console for the ASI when the game has none.
+pub(crate) fn open_hook_console() -> std::io::Result<()> {
+    let open_output = || OpenOptions::new().write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open("CONOUT$");
+    let mut output = CONSOLE_OUTPUT.write();
+    if output.is_none() {
+        *output = Some(match open_output() {
+            Ok(file) => file,
+            Err(_) => {
+                if unsafe { AllocConsole() } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let title: Vec<u16> = "Prototype RTX - Hook Console"
+                    .encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe { SetConsoleTitleW(title.as_ptr()) };
+                open_output()?
+            }
+        });
+    }
+    Ok(())
+}
+
 pub fn log_str(msg: &str) {
     if LOG_TO_STDOUT.load(Ordering::Relaxed) {
         print!("{msg}");
         let _ = std::io::stdout().flush();
         return;
+    }
+    if let Some(output) = CONSOLE_OUTPUT.write().as_mut() {
+        let _ = output.write_all(msg.as_bytes());
     }
     let mut guard = LOG_FILE.write();
     if guard.is_none() && !LOG_INIT_ATTEMPTED.swap(true, Ordering::Relaxed) {
