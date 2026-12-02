@@ -1,13 +1,13 @@
 use crate::ffi::d3d9::{
     com_release, com_vtable, dev_create_query, dev_get_pixel_shader, dev_get_render_state,
     dev_get_render_target, dev_get_texture, query_get_device, query_get_type, succeeded,
-    surf_get_desc, D3DGETDATA_FLUSH, D3DISSUE_BEGIN, D3DISSUE_END, D3DQUERYTYPE,
-    D3DQUERYTYPE_EVENT, D3DQUERYTYPE_OCCLUSION, D3DRS_CLIPPLANEENABLE, D3DRS_COLORVERTEX,
+    surf_get_desc, D3DISSUE_BEGIN, D3DISSUE_END, D3DQUERYTYPE,
+    D3DQUERYTYPE_OCCLUSION, D3DRS_CLIPPLANEENABLE, D3DRS_COLORVERTEX,
     D3DRS_CULLMODE, D3DRS_DIFFUSEMATERIALSOURCE, D3DRS_FOGENABLE, D3DRS_LIGHTING,
     D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_STENCILENABLE, D3DRS_STENCILFAIL, D3DRS_STENCILFUNC,
     D3DRS_STENCILPASS, D3DRS_STENCILZFAIL, D3DRS_ZENABLE, D3DSURFACE_DESC, DWORD, HRESULT,
     IDirect3DBaseTexture9, IDirect3DDevice9, IDirect3DPixelShader9, IDirect3DQuery9,
-    IDirect3DSurface9, S_FALSE, S_OK,
+    IDirect3DSurface9, S_FALSE,
 };
 use crate::ffi::minhook::{MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_RemoveHook, MH_OK};
 use crate::log_msg;
@@ -53,6 +53,39 @@ static CURRENT_FRAME: AtomicU32 = AtomicU32::new(1);
 static GETDATA_FORWARDED: AtomicU64 = AtomicU64::new(0);
 static GETDATA_THROTTLED: AtomicU64 = AtomicU64::new(0);
 static GETDATA_SPIN_BROKEN: AtomicU64 = AtomicU64::new(0);
+static GETDATA_YIELDS: AtomicU64 = AtomicU64::new(0);
+
+// Never cache or synthesize query results. A long run of native S_FALSE for
+// the same call can otherwise monopolize a core while the bridge responds.
+#[derive(Clone, Copy, Default)]
+struct PendingPoll {
+    key: (usize, usize, DWORD, DWORD),
+    consecutive: u16,
+}
+
+impl PendingPoll {
+    fn observe(&mut self, key: (usize, usize, DWORD, DWORD), hr: HRESULT) -> bool {
+        if hr != S_FALSE {
+            self.consecutive = 0;
+            return false;
+        }
+        if self.consecutive == 0 || self.key != key {
+            self.key = key;
+            self.consecutive = 1;
+            return false;
+        }
+        self.consecutive += 1;
+        if self.consecutive >= 256 {
+            self.consecutive = 0;
+            return true;
+        }
+        false
+    }
+}
+
+thread_local! {
+    static PENDING_POLL: std::cell::Cell<PendingPoll> = std::cell::Cell::new(PendingPoll::default());
+}
 
 // V59: Fixed-capacity per-query GetData throttle table (zero heap churn, never AddRefs queries).
 // Eliminates Prototype's 70,000-90,000/frame `Query9_GetData` spin-wait storm over the 32-bit
@@ -65,9 +98,7 @@ struct QuerySlot {
     qtype: D3DQUERYTYPE,
     ours: bool,
     ready: bool,
-    last_value: u32,
     last_issue_frame: u32,
-    last_poll_frame: u32,
     polls_this_frame: u32,
     polls_since_issue: u32,
     last_touch_seq: u32,
@@ -79,9 +110,7 @@ impl QuerySlot {
         qtype: 0,
         ours: false,
         ready: false,
-        last_value: 1,
         last_issue_frame: 0,
-        last_poll_frame: 0,
         polls_this_frame: 0,
         polls_since_issue: 0,
         last_touch_seq: 0,
@@ -139,9 +168,7 @@ impl QueryThrottleTable {
             qtype,
             ours,
             ready: false,
-            last_value: 1,
             last_issue_frame: 0,
-            last_poll_frame: 0,
             polls_this_frame: 0,
             polls_since_issue: 0,
             last_touch_seq: self.touch_seq,
@@ -151,30 +178,6 @@ impl QueryThrottleTable {
 }
 
 static QUERY_TABLE: SrwLock<QueryThrottleTable> = SrwLock::new(QueryThrottleTable::new());
-
-#[inline]
-unsafe fn write_query_result(data: *mut c_void, size: DWORD, value: u32) {
-    if data.is_null() || size == 0 {
-        return;
-    }
-    if size >= 4 {
-        *(data as *mut u32) = value;
-    } else if size == 1 {
-        *(data as *mut u8) = if value != 0 { 1 } else { 0 };
-    }
-}
-
-#[inline]
-unsafe fn read_query_result(data: *const c_void, size: DWORD) -> u32 {
-    if data.is_null() || size == 0 {
-        return 1;
-    }
-    if size >= 4 {
-        *(data as *const u32)
-    } else {
-        *(data as *const u8) as u32
-    }
-}
 
 unsafe fn lookup_or_probe_query(query: *mut IDirect3DQuery9) -> (D3DQUERYTYPE, bool) {
     let id = query as usize;
@@ -198,7 +201,15 @@ unsafe fn lookup_or_probe_query(query: *mut IDirect3DQuery9) -> (D3DQUERYTYPE, b
 }
 
 unsafe extern "system" fn on_issue(query: *mut IDirect3DQuery9, flags: DWORD) -> HRESULT {
+    if crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        let orig: IssueFn = std::mem::transmute(ORIGINAL_ISSUE.load(Ordering::Acquire));
+        return orig(query, flags);
+    }
     let _order = submission_order().lock();
+    if crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        let orig: IssueFn = std::mem::transmute(ORIGINAL_ISSUE.load(Ordering::Acquire));
+        return orig(query, flags);
+    }
     let barrier = QUERY_BARRIER.load(Ordering::Relaxed);
     if !barrier.is_null() {
         let f: QueryBarrier = std::mem::transmute(barrier);
@@ -253,106 +264,103 @@ unsafe extern "system" fn on_get_data(
     flags: DWORD,
 ) -> HRESULT {
     let orig: GetDataFn = std::mem::transmute(ORIGINAL_GET_DATA.load(Ordering::Acquire));
-    if !THROTTLE_ENABLED.load(Ordering::Relaxed) || query.is_null() {
-        return orig(query, data, size, flags);
+    // D3D query readiness and failures are synchronization signals. Always
+    // forward the original call, including FLUSH, and preserve its result.
+    GETDATA_FORWARDED.fetch_add(1, Ordering::Relaxed);
+    let hr = orig(query, data, size, flags);
+    if crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        PENDING_POLL.with(|state| state.set(PendingPoll::default()));
+    } else {
+        let should_yield = PENDING_POLL.with(|state| {
+            let mut pending = state.get();
+            let should_yield = pending.observe((query as usize, data as usize, size, flags), hr);
+            state.set(pending);
+            should_yield
+        });
+        if should_yield {
+            GETDATA_YIELDS.fetch_add(1, Ordering::Relaxed);
+            std::thread::yield_now();
+        }
+    }
+    hr
+}
+
+#[cfg(test)]
+mod get_data_tests {
+    use super::*;
+
+    static NATIVE_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn pending_then_ready(
+        _: *mut IDirect3DQuery9, data: *mut c_void, size: DWORD, flags: DWORD,
+    ) -> HRESULT {
+        assert_eq!((size, flags), (4, 1));
+        if NATIVE_CALLS.fetch_add(1, Ordering::Relaxed) < 256 {
+            return S_FALSE;
+        }
+        *(data as *mut u32) = 0;
+        0
     }
 
-    let id = query as usize;
-    // Never interfere with our own internal plugin rasterization query if anything polls it.
-    if QUERIES.read().plugin == id {
-        return orig(query, data, size, flags);
+    #[test]
+    fn every_pending_poll_reaches_native_and_zero_result_is_preserved() {
+        NATIVE_CALLS.store(0, Ordering::Relaxed);
+        PENDING_POLL.with(|state| state.set(PendingPoll::default()));
+        ORIGINAL_GET_DATA.store(pending_then_ready as *mut c_void, Ordering::Release);
+        let mut value = 123u32;
+        for _ in 0..256 {
+            assert_eq!(unsafe { on_get_data(std::ptr::null_mut(), (&mut value as *mut u32).cast(), 4, 1) }, S_FALSE);
+            assert_eq!(value, 123);
+        }
+        assert_eq!(unsafe { on_get_data(std::ptr::null_mut(), (&mut value as *mut u32).cast(), 4, 1) }, 0);
+        ORIGINAL_GET_DATA.store(std::ptr::null_mut(), Ordering::Release);
+        assert_eq!(NATIVE_CALLS.load(Ordering::Relaxed), 257);
+        assert_eq!(value, 0);
     }
 
-    let (qtype, ours) = lookup_or_probe_query(query);
-    if !ours {
-        return orig(query, data, size, flags);
+    #[test]
+    fn yielding_requires_a_long_same_call_pending_streak() {
+        let key = (1, 2, 4, 1);
+        let mut pending = PendingPoll::default();
+        for _ in 0..255 { assert!(!pending.observe(key, S_FALSE)); }
+        assert!(pending.observe(key, S_FALSE));
+        assert!(!pending.observe(key, S_FALSE));
+        assert!(!pending.observe(key, 0));
+        for _ in 0..255 { assert!(!pending.observe(key, S_FALSE)); }
+        assert!(!pending.observe((3, 2, 4, 1), S_FALSE));
+        assert!(!pending.observe(key, 0x8876_0868_u32 as HRESULT));
     }
 
-    let frame = CURRENT_FRAME.load(Ordering::Relaxed);
-    let flush_wait = (flags & D3DGETDATA_FLUSH) != 0;
-
-    // Fast decision under short write lock; NEVER hold lock across `orig()` bridge call.
-    enum Action {
-        Forward,
-        ReturnOk(u32),
-        ReturnFalse,
+    unsafe extern "system" fn native_query(
+        _: *mut IDirect3DQuery9,
+        data: *mut c_void,
+        size: DWORD,
+        flags: DWORD,
+    ) -> HRESULT {
+        assert_eq!(size, 4);
+        assert_eq!(flags, 1);
+        *(data as *mut u32) = 0x1234_5678;
+        0x8876_0868_u32 as HRESULT
     }
 
-    let action = {
-        let mut table = QUERY_TABLE.write();
-        let idx = table.alloc_slot(id, qtype, true);
-        let s = &mut table.slots[idx];
-        if s.last_poll_frame != frame {
-            s.last_poll_frame = frame;
-            s.polls_this_frame = 0;
-        }
-        s.polls_this_frame = s.polls_this_frame.saturating_add(1);
-        s.polls_since_issue = s.polls_since_issue.saturating_add(1);
-
-        if qtype == D3DQUERYTYPE_EVENT {
-            if s.ready {
-                Action::ReturnOk(1)
-            } else if s.polls_this_frame == 1 && !flush_wait {
-                Action::Forward
-            } else {
-                // Event queries with D3DGETDATA_FLUSH or repeated same-frame polls:
-                // return signaled immediately to prevent cross-process IPC spin stalls.
-                s.ready = true;
-                s.last_value = 1;
-                Action::ReturnOk(1)
-            }
-        } else if qtype == D3DQUERYTYPE_OCCLUSION {
-            if s.ready {
-                Action::ReturnOk(s.last_value)
-            } else if s.polls_this_frame == 1 {
-                // Allow at most 1 genuine bridge poll per query per frame.
-                Action::Forward
-            } else if flush_wait || s.polls_this_frame >= 2 {
-                // Game is spinning inside the same frame waiting for async bridge reply.
-                // Return cached visible pixel count (>= 1) so the game never stalls or
-                // falsely occludes buildings/roads/lights while waiting on the 32-bit bridge.
-                let val = s.last_value.max(1);
-                s.ready = true;
-                s.last_value = val;
-                GETDATA_SPIN_BROKEN.fetch_add(1, Ordering::Relaxed);
-                Action::ReturnOk(val)
-            } else {
-                Action::ReturnFalse
-            }
-        } else {
-            Action::Forward
-        }
-    };
-
-    match action {
-        Action::ReturnOk(val) => {
-            GETDATA_THROTTLED.fetch_add(1, Ordering::Relaxed);
-            write_query_result(data, size, val);
-            S_OK
-        }
-        Action::ReturnFalse => {
-            GETDATA_THROTTLED.fetch_add(1, Ordering::Relaxed);
-            S_FALSE
-        }
-        Action::Forward => {
-            GETDATA_FORWARDED.fetch_add(1, Ordering::Relaxed);
-            let hr = orig(query, data, size, flags);
-            if hr == S_OK {
-                let val = read_query_result(data, size);
-                let mut table = QUERY_TABLE.write();
-                if let Some(idx) = table.find(id) {
-                    let s = &mut table.slots[idx];
-                    s.ready = true;
-                    s.last_value = val;
-                }
-            }
-            hr
-        }
+    #[test]
+    fn preserves_native_result_and_output() {
+        ORIGINAL_GET_DATA.store(native_query as *mut c_void, Ordering::Release);
+        let mut value = 0u32;
+        let result = unsafe {
+            on_get_data(std::ptr::null_mut(), (&mut value as *mut u32).cast(), 4, 1)
+        };
+        ORIGINAL_GET_DATA.store(std::ptr::null_mut(), Ordering::Release);
+        assert_eq!(result as u32, 0x8876_0868);
+        assert_eq!(value, 0x1234_5678);
     }
 }
 
 pub fn set_query_throttle_enabled(enabled: bool) {
-    THROTTLE_ENABLED.store(enabled, Ordering::Relaxed);
+    if enabled {
+        log_msg!("[QUERY] Unsafe GetData throttle disabled; native results are forwarded\n");
+    }
+    THROTTLE_ENABLED.store(false, Ordering::Relaxed);
 }
 
 pub fn query_throttle_enabled() -> bool {
@@ -365,13 +373,15 @@ pub fn submission_diagnostics_frame(frame: u32) {
         let fwd = GETDATA_FORWARDED.swap(0, Ordering::Relaxed);
         let thr = GETDATA_THROTTLED.swap(0, Ordering::Relaxed);
         let brk = GETDATA_SPIN_BROKEN.swap(0, Ordering::Relaxed);
+        let yields = GETDATA_YIELDS.swap(0, Ordering::Relaxed);
         if fwd != 0 || thr != 0 {
             log_msg!(
-                "[V59-QUERY-THROTTLE] enabled={} forwarded={} throttled={} spinBroken={} (avgFwdPerFrame={:.1})\n",
+                "[V59-QUERY-THROTTLE] enabled={} forwarded={} throttled={} spinBroken={} yields={} (avgFwdPerFrame={:.1})\n",
                 THROTTLE_ENABLED.load(Ordering::Relaxed) as i32,
                 fwd,
                 thr,
                 brk,
+                yields,
                 fwd as f64 / 300.0
             );
         }

@@ -2588,8 +2588,44 @@ pub unsafe fn warmup_texture_bridge_effects(dev: *mut IDirect3DDevice9) {
     warmup_facade_glow(dev);
 }
 
+fn discard_depth_batch() {
+    let query = DEPTH_BATCH.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    DEPTH_BATCH_LENGTH.store(0, Ordering::Relaxed);
+    if !query.is_null() {
+        unsafe { com_release(query) };
+    }
+}
+
+#[cfg(test)]
+mod depth_batch_reset_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static RELEASES: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "system" fn release(_: *mut c_void) -> u32 {
+        RELEASES.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    #[test]
+    fn reset_discards_batch_once() {
+        let mut table = [std::ptr::null_mut::<c_void>(); 8];
+        table[2] = release as *mut c_void;
+        let mut object = table.as_mut_ptr();
+        let query = (&mut object as *mut *mut *mut c_void).cast::<IDirect3DQuery9>();
+        DEPTH_BATCH.store(query, Ordering::Release);
+        DEPTH_BATCH_LENGTH.store(7, Ordering::Relaxed);
+        RELEASES.store(0, Ordering::Relaxed);
+        discard_depth_batch();
+        discard_depth_batch();
+        assert!(DEPTH_BATCH.load(Ordering::Acquire).is_null());
+        assert_eq!(DEPTH_BATCH_LENGTH.load(Ordering::Relaxed), 0);
+        assert_eq!(RELEASES.load(Ordering::Relaxed), 1);
+    }
+}
+
 pub fn reset_texture_bridge() {
-    end_depth_batch();
+    discard_depth_batch();
     unsafe { reset_particle_query_replay() };
     reset_submission_diagnostics();
     reset_smoke_bridge();

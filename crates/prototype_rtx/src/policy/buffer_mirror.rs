@@ -40,14 +40,16 @@ impl BufferMirror {
     }
 
     pub fn read(&self, offset: usize, size: usize, target: &mut [u8]) -> bool {
-        if size == 0
-            || target.len() < size
-            || !self.range(offset, size)
-            || self.valid[offset..offset + size].contains(&0)
-        {
-            return false;
-        }
-        target[..size].copy_from_slice(&self.bytes[offset..offset + size]);
+        if target.len() < size { return false; }
+        let Some(bytes) = self.observed_slice(offset, size) else { return false; };
+        target[..size].copy_from_slice(bytes);
         true
+    }
+
+    pub fn observed_slice(&self, offset: usize, size: usize) -> Option<&[u8]> {
+        if size == 0 || !self.range(offset, size) || self.valid[offset..offset + size].contains(&0) {
+            return None;
+        }
+        Some(&self.bytes[offset..offset + size])
     }
 }

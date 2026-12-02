@@ -36,6 +36,7 @@ use crate::ffi::d3d9::{
 };
 use crate::ffi::minhook::{MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_RemoveHook, MH_OK};
 use crate::log_msg;
+use crate::policy::buffer_mirror::BufferMirror;
 use crate::policy::static_ffp_policy::{
     classify_decl_for_static_ffp, is_buffer_dynamic, StaticFfpDeclInfo,
 };
@@ -298,7 +299,32 @@ struct IbMeta {
     global_min: u32,
     global_max: u32,
     has_minmax: bool,
-    dynamic_bytes: Option<Vec<u8>>,
+    dynamic_bytes: Option<BufferMirror>,
+}
+
+impl IbMeta {
+    fn update_global_minmax(&mut self, range: Option<(u32, u32)>, lock: ActiveIbLock) {
+        let index_size = match self.format {
+            D3DFMT_INDEX16 => 2,
+            D3DFMT_INDEX32 => 4,
+            _ => { self.has_minmax = false; return; }
+        };
+        if lock.offset % index_size != 0 || lock.size % index_size != 0 {
+            self.has_minmax = false;
+            return;
+        }
+        let Some((min, max)) = range else { self.has_minmax = false; return; };
+        if lock.offset == 0 && lock.size == self.size as usize {
+            self.global_min = min;
+            self.global_max = max;
+            self.has_minmax = true;
+        } else if lock.flags & D3DLOCK_DISCARD != 0 {
+            self.has_minmax = false;
+        } else if self.has_minmax {
+            self.global_min = self.global_min.min(min);
+            self.global_max = self.global_max.max(max);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -513,17 +539,18 @@ fn record_ib_lock_internal(
         if len == 0 {
             return;
         }
-        for slot in &mut st.active_locks {
-            if slot.ib == key || slot.ib == 0 {
-                *slot = ActiveIbLock {
-                    ib: key,
-                    mapped: mapped as usize,
-                    offset: off,
-                    size: len,
-                    flags,
-                };
-                return;
-            }
+        let slot_index = st.active_locks.iter().position(|slot| slot.ib == key)
+            .or_else(|| st.active_locks.iter().position(|slot| slot.ib == 0));
+        if let Some(index) = slot_index {
+            let slot = &mut st.active_locks[index];
+            *slot = ActiveIbLock { ib: key, mapped: mapped as usize, offset: off, size: len, flags };
+            return;
+        }
+        let dropped = st.active_locks[0].ib;
+        if let Some(meta) = st.ib_meta.get_mut(&dropped) {
+            meta.version = next_version();
+            meta.has_minmax = false;
+            if let Some(mirror) = meta.dynamic_bytes.as_mut() { mirror.invalidate(); }
         }
         st.active_locks[0] = ActiveIbLock {
             ib: key,
@@ -533,6 +560,54 @@ fn record_ib_lock_internal(
             flags,
         };
     });
+}
+
+#[cfg(test)]
+mod ib_observation_tests {
+    use super::*;
+
+    #[test]
+    fn only_observed_bytes_survive_discard() {
+        let mut mirror = BufferMirror::new(8);
+        let mut out = [0; 8];
+        mirror.write(0, Some(&[1, 2]), 2, false);
+        assert!(!mirror.read(0, 4, &mut out));
+        mirror.write(2, Some(&[3, 4]), 2, false);
+        assert!(mirror.read(0, 4, &mut out));
+        assert_eq!(&out[..4], &[1, 2, 3, 4]);
+        mirror.write(4, Some(&[5, 6]), 2, true);
+        assert!(!mirror.read(0, 2, &mut out));
+        assert!(!mirror.read(2, 4, &mut out));
+        assert!(mirror.read(4, 2, &mut out));
+        assert_eq!(&out[..2], &[5, 6]);
+    }
+
+    #[test]
+    fn global_minmax_needs_a_full_initial_write() {
+        let mut meta = IbMeta {
+            size: 8, format: D3DFMT_INDEX16, usage: D3DUSAGE_DYNAMIC,
+            pool: D3DPOOL_DEFAULT, version: 0, write_count: 0, last_write_frame: 0,
+            global_min: 0, global_max: 0, has_minmax: false, dynamic_bytes: None,
+        };
+        let mut lock = ActiveIbLock { size: 4, ..ActiveIbLock::EMPTY };
+        meta.update_global_minmax(Some((2, 4)), lock);
+        assert!(!meta.has_minmax);
+        lock.size = 8;
+        meta.update_global_minmax(Some((0, 6)), lock);
+        assert!(meta.has_minmax);
+        lock.offset = 4; lock.size = 4;
+        meta.update_global_minmax(Some((2, 9)), lock);
+        assert_eq!((meta.global_min, meta.global_max), (0, 9));
+        lock.flags = D3DLOCK_DISCARD;
+        meta.update_global_minmax(Some((2, 4)), lock);
+        assert!(!meta.has_minmax);
+        lock.offset = 0; lock.size = 8;
+        meta.update_global_minmax(Some((1, 3)), lock);
+        assert!(meta.has_minmax);
+        lock.offset = 1; lock.size = 2; lock.flags = 0;
+        meta.update_global_minmax(Some((2, 4)), lock);
+        assert!(!meta.has_minmax);
+    }
 }
 
 fn record_ib_unlock_internal(ib: *mut IDirect3DIndexBuffer9) {
@@ -571,9 +646,6 @@ fn record_ib_unlock_internal(ib: *mut IDirect3DIndexBuffer9) {
         meta.version = next_version();
         meta.write_count = meta.write_count.saturating_add(1);
         meta.last_write_frame = FRAMES.load(Ordering::Relaxed);
-        let full_overwrite =
-            (lock.flags & D3DLOCK_DISCARD) != 0 || (lock.offset == 0 && lock.size >= meta.size as usize);
-
         let src_bytes = unsafe { std::slice::from_raw_parts(lock.mapped as *const u8, lock.size) };
         let range = if meta.format == D3DFMT_INDEX16 {
             let count = lock.size / 2;
@@ -613,33 +685,21 @@ fn record_ib_unlock_internal(ib: *mut IDirect3DIndexBuffer9) {
             None
         };
 
-        if let Some((mn, mx)) = range {
-            if full_overwrite || !meta.has_minmax {
-                meta.global_min = mn;
-                meta.global_max = mx;
-                meta.has_minmax = true;
-            } else {
-                meta.global_min = meta.global_min.min(mn);
-                meta.global_max = meta.global_max.max(mx);
-            }
-        } else if full_overwrite {
-            meta.has_minmax = false;
-        }
+        meta.update_global_minmax(range, lock);
 
         // Maintain bounded CPU mirror for DYNAMIC IBs so we never lock dynamic buffers for reading.
         if (meta.usage & D3DUSAGE_DYNAMIC) != 0 && (meta.size as usize) <= MAX_DYNAMIC_IB_SINGLE_BYTES
         {
             let total = meta.size as usize;
+            let mirror_bytes = total * 2;
             if meta.dynamic_bytes.is_none()
-                && st.dynamic_ib_bytes_total.saturating_add(total) <= MAX_DYNAMIC_IB_TOTAL_BYTES
+                && st.dynamic_ib_bytes_total.saturating_add(mirror_bytes) <= MAX_DYNAMIC_IB_TOTAL_BYTES
             {
-                meta.dynamic_bytes = Some(vec![0u8; total]);
-                st.dynamic_ib_bytes_total += total;
+                meta.dynamic_bytes = Some(BufferMirror::new(total));
+                st.dynamic_ib_bytes_total += mirror_bytes;
             }
             if let Some(buf) = meta.dynamic_bytes.as_mut() {
-                if buf.len() >= lock.offset + lock.size {
-                    buf[lock.offset..lock.offset + lock.size].copy_from_slice(src_bytes);
-                }
+                buf.write(lock.offset, Some(src_bytes), lock.size, lock.flags & D3DLOCK_DISCARD != 0);
             }
         }
     });
@@ -679,6 +739,9 @@ unsafe extern "system" fn hooked_create_vb(
     shared: *mut HANDLE,
 ) -> HRESULT {
     let orig: CreateVbFn = std::mem::transmute(ORIG_CREATE_VB.load(Ordering::Acquire));
+    if crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        return orig(dev, length, usage, fvf, pool, out, shared);
+    }
     let watched = WATCHED_DEVICE.load(Ordering::Acquire);
     let internal = IN_GUARD.with(|c| c.get());
     let effective_usage = if !internal
@@ -735,6 +798,9 @@ unsafe extern "system" fn hooked_create_ib(
     shared: *mut HANDLE,
 ) -> HRESULT {
     let orig: CreateIbFn = std::mem::transmute(ORIG_CREATE_IB.load(Ordering::Acquire));
+    if crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        return orig(dev, length, usage, format, pool, out, shared);
+    }
     let watched = WATCHED_DEVICE.load(Ordering::Acquire);
     let internal = IN_GUARD.with(|c| c.get());
     let effective_usage = if !internal
@@ -760,7 +826,7 @@ unsafe extern "system" fn hooked_create_ib(
             if let Some(old) = st.ib_meta.remove(&key) {
                 need_bump = true;
                 if let Some(b) = old.dynamic_bytes {
-                    st.dynamic_ib_bytes_total = st.dynamic_ib_bytes_total.saturating_sub(b.len());
+                    st.dynamic_ib_bytes_total = st.dynamic_ib_bytes_total.saturating_sub(b.bytes.len() + b.valid.len());
                 }
             }
             if st.ib_meta.len() >= MAX_IB_META {
@@ -801,14 +867,17 @@ unsafe extern "system" fn hooked_ib_lock(
 ) -> HRESULT {
     let orig: IbLockFn = std::mem::transmute(ORIG_IB_LOCK.load(Ordering::Acquire));
     let hr = orig(ib, offset, size, data, flags);
-    if succeeded(hr) && (flags & D3DLOCK_READONLY) == 0 && !data.is_null() && !(*data).is_null() {
+    if !crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire)
+        && succeeded(hr) && (flags & D3DLOCK_READONLY) == 0 && !data.is_null() && !(*data).is_null() {
         record_ib_lock_internal(ib, offset, size, *data, flags);
     }
     hr
 }
 
 unsafe extern "system" fn hooked_ib_unlock(ib: *mut IDirect3DIndexBuffer9) -> HRESULT {
-    record_ib_unlock_internal(ib);
+    if !crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        record_ib_unlock_internal(ib);
+    }
     let orig: IbUnlockFn = std::mem::transmute(ORIG_IB_UNLOCK.load(Ordering::Acquire));
     orig(ib)
 }
@@ -1507,8 +1576,8 @@ unsafe fn read_ib_slice_bytes(
         if let Some(st) = guard.as_ref() {
             if let Some(meta) = st.ib_meta.get(&(ib as usize)) {
                 if let Some(buf) = meta.dynamic_bytes.as_ref() {
-                    if buf.len() >= byte_offset + byte_len {
-                        return Some(buf[byte_offset..byte_offset + byte_len].to_vec());
+                    if let Some(bytes) = buf.observed_slice(byte_offset, byte_len) {
+                        return Some(bytes.to_vec());
                     }
                 }
             }

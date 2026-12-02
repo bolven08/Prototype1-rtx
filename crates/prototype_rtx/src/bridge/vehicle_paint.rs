@@ -522,6 +522,14 @@ pub unsafe fn prepare_vehicle_paint(
         created_result.as_ptr()
     };
 
+    let on_upload_failure = |state: &mut VehiclePaintState| {
+        if reusing {
+            // Some mip levels may already have been overwritten.
+            state.cache[target_idx].clear_deferred(frame);
+        }
+        on_failure(state)
+    };
+
     let mut mip = Vec::new();
     let paint_rgb = [paint[0], paint[1], paint[2]];
     bake_vehicle_base(&inputs, w, h, &paint_rgb, stripe[0], &mut mip);
@@ -540,7 +548,11 @@ pub unsafe fn prepare_vehicle_paint(
             std::ptr::null(),
             0,
         )) {
-            return on_failure(&mut state);
+            return on_upload_failure(&mut state);
+        }
+        if lock.p_bits.is_null() || lock.pitch < (mw * 4) as i32 {
+            let _ = tex_unlock_rect(tex_ptr, level);
+            return on_upload_failure(&mut state);
         }
         let dst_base = lock.p_bits as *mut u8;
         let pitch = lock.pitch as usize;
@@ -552,7 +564,7 @@ pub unsafe fn prepare_vehicle_paint(
             );
         }
         if failed(tex_unlock_rect(tex_ptr, level)) {
-            return on_failure(&mut state);
+            return on_upload_failure(&mut state);
         }
         if mw == 1 && mh == 1 {
             break;

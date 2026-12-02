@@ -1196,11 +1196,6 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
                 set_vertex_range_guard_enabled(vrg_on);
             }
             y += 26.0;
-            let mut qt_on = query_throttle_enabled();
-            if ui.checkbox(content_x, y, col_w, "ThrottleQueryGetData", &mut qt_on) {
-                set_query_throttle_enabled(qt_on);
-            }
-            y += 34.0;
 
             s_dirty |= ui.slider_f32(content_x, y, content_w, "NearDistance (m)", &mut s360.near_distance, 20.0, 120.0);
             y += 28.0;

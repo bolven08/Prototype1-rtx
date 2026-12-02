@@ -111,10 +111,18 @@ unsafe extern "system" fn hooked_present(
             });
             crate::overlay::input_hook::confine_fullscreen_cursor();
             let _order = submission_order().lock();
+            if crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+                return orig(p_dev, a, b, c, d);
+            }
             crate::overlay::imgui_menu::render_overlay_on_present(p_dev);
             on_frame_begin(p_dev);
             let _timer = RenderFrameRegion::new(FrameRegion::Present);
-            return orig(p_dev, a, b, c, d);
+            let hr = orig(p_dev, a, b, c, d);
+            if hr as u32 == 0x8876_0868 {
+                crate::bridge::hooks::DEVICE_SUSPENDED.store(true, Ordering::Release);
+                log_msg!("[D3D9] Present reported DEVICELOST; plugin work suspended until Reset\n");
+            }
+            return hr;
         }
         return orig(p_dev, a, b, c, d);
     }

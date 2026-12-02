@@ -872,7 +872,14 @@ unsafe fn find_or_build_mask(
     }
 
     if !valid {
-        if !reusing_tex {
+        if reusing_tex {
+            // A failed upload can leave earlier mip levels overwritten. Never
+            // publish this texture under the evicted entry's old identity.
+            state.unlink(slot_idx);
+            state.cache[slot_idx].clear_deferred(frame);
+            state.failed += 1;
+            return None;
+        } else {
             com_release(result);
         }
         state.failed += 1;

@@ -113,6 +113,7 @@ static ORIG_DRAW_INDEXED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut(
 static ORIG_DRAW_PRIM_UP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DRAW_INDEXED_UP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_RESET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) static DEVICE_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PUBLISHED_VIS_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -329,6 +330,9 @@ macro_rules! define_depth_boundary {
                     return next(device $(, $arg)*);
                 }
                 let _order = submission_order().lock();
+                if DEVICE_SUSPENDED.load(Ordering::Acquire) {
+                    return next(device $(, $arg)*);
+                }
                 end_depth_batch();
                 next(device $(, $arg)*)
             }
@@ -367,6 +371,9 @@ mod boundary_set_rt {
             return next(device, idx, surf);
         }
         let _order = submission_order().lock();
+        if DEVICE_SUSPENDED.load(Ordering::Acquire) {
+            return next(device, idx, surf);
+        }
         end_depth_batch();
         let hr = next(device, idx, surf);
         if succeeded(hr) && idx == 0 {
@@ -424,7 +431,7 @@ mod boundary_set_ds {
             return next(device, surf);
         }
         let hr = next(device, surf);
-        if succeeded(hr) {
+        if succeeded(hr) && !DEVICE_SUSPENDED.load(Ordering::Acquire) {
             SHADOW_DS_PTR.store(surf as usize, Ordering::Relaxed);
             SHADOW_DS_VALID.store(true, Ordering::Release);
         }
@@ -944,6 +951,9 @@ unsafe extern "system" fn hooked_draw_indexed_primitive(
         return orig(dev, prim_type, base, min, vertices, start, count);
     }
     let _order = submission_order().lock();
+    if DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        return orig(dev, prim_type, base, min, vertices, start, count);
+    }
     if DRAW_DEPTH.with(|c| c.get() != 0) || is_particle_query_replay() {
         end_depth_batch();
         return orig(dev, prim_type, base, min, vertices, start, count);
@@ -1130,6 +1140,9 @@ unsafe extern "system" fn hooked_draw_primitive(
 ) -> HRESULT {
     let orig: DrawPrimitiveFn = std::mem::transmute(ORIG_DRAW_PRIM.load(Ordering::Acquire));
     let _order = submission_order().lock();
+    if DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        return orig(dev, prim_type, start, count);
+    }
     if dev == active_device() {
         end_depth_batch();
     }
@@ -1244,6 +1257,9 @@ unsafe extern "system" fn hooked_draw_primitive_up(
 ) -> HRESULT {
     let orig: DrawPrimitiveUpFn = std::mem::transmute(ORIG_DRAW_PRIM_UP.load(Ordering::Acquire));
     let _order = submission_order().lock();
+    if DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        return orig(dev, prim_type, count, vertices, stride);
+    }
     if dev == active_device() {
         end_depth_batch();
     }
@@ -1326,6 +1342,9 @@ unsafe extern "system" fn hooked_draw_indexed_primitive_up(
     let orig: DrawIndexedPrimitiveUpFn =
         std::mem::transmute(ORIG_DRAW_INDEXED_UP.load(Ordering::Acquire));
     let _order = submission_order().lock();
+    if DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        return orig(dev, prim_type, min, vertex_count, count, indices, format, vertices, stride);
+    }
     if dev == active_device() {
         end_depth_batch();
     }
@@ -1433,6 +1452,7 @@ unsafe extern "system" fn hooked_reset(
         return orig(dev, parameters);
     }
     let _order = submission_order().lock();
+    DEVICE_SUSPENDED.store(true, Ordering::Release);
     invalidate_shadow_render_targets();
     crate::overlay::imgui_menu::invalidate_overlay_device_objects();
     reset_api_lights();
@@ -1468,6 +1488,9 @@ unsafe extern "system" fn hooked_reset(
     let hr = orig(dev, parameters);
     if succeeded(hr) {
         refresh_target(dev);
+        // Calls made by the device during Reset may have updated shadow state.
+        invalidate_vertex_range_shadow_state();
+        DEVICE_SUSPENDED.store(false, Ordering::Release);
         warmup_texture_bridge_effects(dev);
     }
     let (w, h) = (

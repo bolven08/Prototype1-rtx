@@ -82,6 +82,9 @@ unsafe extern "system" fn on_lock(
 ) -> HRESULT {
     let orig: LockFn = std::mem::transmute(ORIGINAL_LOCK.load(Ordering::Acquire));
     let hr = orig(buffer, offset, size, data, flags);
+    if crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        return hr;
+    }
     if succeeded(hr) && (flags & D3DLOCK_READONLY) == 0 {
         let obs = WRITE_OBSERVER.load(Ordering::Acquire);
         if !obs.is_null() {
@@ -133,6 +136,10 @@ unsafe extern "system" fn on_lock(
 }
 
 unsafe extern "system" fn on_unlock(buffer: *mut IDirect3DVertexBuffer9) -> HRESULT {
+    if crate::bridge::hooks::DEVICE_SUSPENDED.load(Ordering::Acquire) {
+        let orig: UnlockFn = std::mem::transmute(ORIGINAL_UNLOCK.load(Ordering::Acquire));
+        return orig(buffer);
+    }
     let raw_unlock = RAW_UNLOCK_OBSERVER.load(Ordering::Acquire);
     if !raw_unlock.is_null() {
         let f: RawBufferUnlockObserver = std::mem::transmute(raw_unlock);
