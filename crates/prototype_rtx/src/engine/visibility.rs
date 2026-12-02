@@ -492,6 +492,29 @@ pub unsafe extern "C" fn proto_rust_lighting_sphere(
     1
 }
 
+unsafe fn renderer_plane_slice<'a>(planes: *const f32, plane_count: u32) -> Option<&'a [f32]> {
+    if plane_count != 6 || planes.is_null() || (planes as usize) % std::mem::align_of::<f32>() != 0 {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(planes, 24))
+}
+
+#[cfg(test)]
+mod renderer_plane_input_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_short_null_and_unaligned_plane_input() {
+        let one = [1.0f32; 4];
+        assert!(unsafe { renderer_plane_slice(one.as_ptr(), 1) }.is_none());
+        assert!(unsafe { renderer_plane_slice(std::ptr::null(), 6) }.is_none());
+        let unaligned = unsafe { one.as_ptr().cast::<u8>().add(1).cast::<f32>() };
+        assert!(unsafe { renderer_plane_slice(unaligned, 6) }.is_none());
+        let six = [0.0f32; 24];
+        assert_eq!(unsafe { renderer_plane_slice(six.as_ptr(), 6) }.unwrap().len(), 24);
+    }
+}
+
 unsafe fn queue_renderer_view(
     owner: *mut c_void,
     output: *mut c_void,
@@ -516,12 +539,13 @@ unsafe fn queue_renderer_view(
         let active_mode = MODE.load(Ordering::Relaxed);
         let full_or_smart = active_mode == 3
             || (active_mode == 4 && SMART360_ENABLED.load(Ordering::Relaxed));
-        if renderer && full_or_smart && c.count != 0 && c.bounds != 0 && !planes.is_null() {
-            let plane_slice = std::slice::from_raw_parts(planes, 24);
-            if is_renderer_perspective_view(plane_slice, plane_count, size) {
-                c.planes.copy_from_slice(plane_slice);
-                c.size = size;
-                c.serial = 1;
+        if renderer && full_or_smart && c.count != 0 && c.bounds != 0 {
+            if let Some(plane_slice) = renderer_plane_slice(planes, plane_count) {
+                if is_renderer_perspective_view(plane_slice, plane_count, size) {
+                    c.planes.copy_from_slice(plane_slice);
+                    c.size = size;
+                    c.serial = 1;
+                }
             }
         }
         Some(c)

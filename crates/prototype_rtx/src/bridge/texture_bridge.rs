@@ -1132,7 +1132,9 @@ unsafe fn find_shader(st: &mut TextureBridgeState, shader: *mut IUnknown, pixel:
             &mut size,
         )
     };
-    if failed(hr2) {
+    // GetFunction writes the returned byte count back through `size`.
+    // Validate it again before creating a slice into the allocated buffer.
+    if failed(hr2) || size < 4 || size % 4 != 0 || size as usize > bytes.len() * 4 {
         return None;
     }
     let raw_bytes = std::slice::from_raw_parts(bytes.as_ptr() as *const u8, size as usize);

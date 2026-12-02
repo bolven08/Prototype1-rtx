@@ -1014,7 +1014,14 @@ pub unsafe fn initialize_vertex_range_guard(device: *mut IDirect3DDevice9) -> bo
         &ORIG_SET_TSS,
         &SET_TSS_ADDR,
     );
-    SHADOW_HOOKS_ACTIVE.store(ok_decl && ok_set_ib && ok_stream && ok_tss, Ordering::Release);
+    // Raw shadow pointers are non-owning: a concurrent Set* can drop the
+    // last device reference while a draw is inspecting them. StateBlock::Apply
+    // may also change bindings without passing through these setter hooks.
+    // Resolve through Get* and hold the returned COM references for the draw.
+    SHADOW_HOOKS_ACTIVE.store(false, Ordering::Release);
+    if ok_decl && ok_set_ib && ok_stream && ok_tss {
+        log_msg!("[V57-VERTEX-RANGE] raw binding shadow disabled; using owned Get* references\n");
+    }
     invalidate_vertex_range_shadow_state();
 
     // Hook or subscribe to IDirect3DIndexBuffer9::Lock (slot 11) and Unlock (slot 12)
@@ -1596,12 +1603,17 @@ unsafe fn read_ib_slice_bytes(
         byte_len as UINT,
         &mut ptr,
         D3DLOCK_READONLY,
-    )) || ptr.is_null()
-    {
+    )) {
+        return None;
+    }
+    if ptr.is_null() {
+        let _ = ib_unlock(ib);
         return None;
     }
     let out = std::slice::from_raw_parts(ptr as *const u8, byte_len).to_vec();
-    ib_unlock(ib);
+    if failed(ib_unlock(ib)) {
+        return None;
+    }
     Some(out)
 }
 
@@ -1694,10 +1706,13 @@ unsafe fn get_or_create_padded_vb(
     let mut src_copy: Option<Vec<u8>> = None;
     if orig_meta.size > 0
         && succeeded(vb_lock(orig_vb, 0, orig_meta.size, &mut src_ptr, D3DLOCK_READONLY))
-        && !src_ptr.is_null()
     {
-        src_copy = Some(std::slice::from_raw_parts(src_ptr as *const u8, orig_meta.size as usize).to_vec());
-        vb_unlock(orig_vb);
+        if !src_ptr.is_null() {
+            src_copy = Some(std::slice::from_raw_parts(src_ptr as *const u8, orig_meta.size as usize).to_vec());
+        }
+        if failed(vb_unlock(orig_vb)) {
+            return None;
+        }
     }
     let src_bytes = src_copy?;
     let mut new_vb: *mut IDirect3DVertexBuffer9 = std::ptr::null_mut();
@@ -1714,7 +1729,12 @@ unsafe fn get_or_create_padded_vb(
         return None;
     }
     let mut dst_ptr: *mut c_void = std::ptr::null_mut();
-    if failed(vb_lock(new_vb, 0, padded_size, &mut dst_ptr, 0)) || dst_ptr.is_null() {
+    if failed(vb_lock(new_vb, 0, padded_size, &mut dst_ptr, 0)) {
+        com_release(new_vb);
+        return None;
+    }
+    if dst_ptr.is_null() {
+        let _ = vb_unlock(new_vb);
         com_release(new_vb);
         return None;
     }
@@ -1871,8 +1891,12 @@ unsafe fn get_or_create_sanitized_ib(
         return None;
     }
     let mut dst_ptr: *mut c_void = std::ptr::null_mut();
-    if failed(ib_lock(new_ib, 0, out_bytes_vec.len() as UINT, &mut dst_ptr, 0)) || dst_ptr.is_null()
-    {
+    if failed(ib_lock(new_ib, 0, out_bytes_vec.len() as UINT, &mut dst_ptr, 0)) {
+        com_release(new_ib);
+        return None;
+    }
+    if dst_ptr.is_null() {
+        let _ = ib_unlock(new_ib);
         com_release(new_ib);
         return None;
     }
@@ -1989,6 +2013,91 @@ unsafe fn resolve_bound_ib(
         (p, r)
     } else {
         (std::ptr::null_mut(), ComRef::null())
+    }
+}
+
+#[cfg(test)]
+mod ib_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn index_read_unlocks_successful_lock_and_rejects_unlock_error() {
+        #[repr(C)]
+        struct FakeBuffer {
+            vtable: *const *mut c_void,
+            data: [u8; 4],
+            null_data: bool,
+            unlock_fails: bool,
+            unlocks: u32,
+        }
+        extern "system" fn lock(this: *mut c_void, _: UINT, _: UINT, out: *mut *mut c_void, _: DWORD) -> HRESULT {
+            let buffer = unsafe { &mut *this.cast::<FakeBuffer>() };
+            unsafe { *out = if buffer.null_data { std::ptr::null_mut() } else { buffer.data.as_mut_ptr().cast() }; }
+            0
+        }
+        extern "system" fn unlock(this: *mut c_void) -> HRESULT {
+            let buffer = unsafe { &mut *this.cast::<FakeBuffer>() };
+            buffer.unlocks += 1;
+            if buffer.unlock_fails { -1 } else { 0 }
+        }
+        let mut vtable = [std::ptr::null_mut::<c_void>(); 13];
+        vtable[11] = lock as *mut c_void;
+        vtable[12] = unlock as *mut c_void;
+        let mut buffer = FakeBuffer { vtable: vtable.as_ptr(), data: [1, 2, 3, 4], null_data: true, unlock_fails: false, unlocks: 0 };
+        let ptr = (&raw mut buffer).cast::<IDirect3DIndexBuffer9>();
+        assert!(unsafe { read_ib_slice_bytes(ptr, 4, 0, D3DPOOL_MANAGED, 0, 4) }.is_none());
+        assert_eq!(buffer.unlocks, 1);
+        buffer.null_data = false;
+        buffer.unlock_fails = true;
+        assert!(unsafe { read_ib_slice_bytes(ptr, 4, 0, D3DPOOL_MANAGED, 0, 4) }.is_none());
+        assert_eq!(buffer.unlocks, 2);
+        buffer.unlock_fails = false;
+        assert_eq!(unsafe { read_ib_slice_bytes(ptr, 4, 0, D3DPOOL_MANAGED, 0, 4) }, Some(vec![1, 2, 3, 4]));
+        assert_eq!(buffer.unlocks, 3);
+    }
+
+    #[test]
+    fn resolves_current_binding_and_holds_a_com_reference() {
+        #[repr(C)]
+        struct Buffer { vtable: *const *mut c_void, refs: u32 }
+        #[repr(C)]
+        struct Device { vtable: *const *mut c_void, bound: *mut Buffer, gets: u32 }
+        extern "system" fn release(this: *mut c_void) -> u32 {
+            let buffer = unsafe { &mut *this.cast::<Buffer>() };
+            buffer.refs -= 1;
+            buffer.refs
+        }
+        extern "system" fn get_indices(this: *mut c_void, out: *mut *mut IDirect3DIndexBuffer9) -> HRESULT {
+            unsafe {
+                let device = &mut *this.cast::<Device>();
+                device.gets += 1;
+                (*device.bound).refs += 1;
+                *out = device.bound.cast();
+            }
+            0
+        }
+        let mut buffer_vtable = [std::ptr::null_mut::<c_void>(); 3];
+        buffer_vtable[2] = release as *mut c_void;
+        let mut device_vtable = [std::ptr::null_mut::<c_void>(); 106];
+        device_vtable[105] = get_indices as *mut c_void;
+        let mut first = Buffer { vtable: buffer_vtable.as_ptr(), refs: 1 };
+        let mut second = Buffer { vtable: buffer_vtable.as_ptr(), refs: 1 };
+        let second_ptr = &raw mut second;
+        let mut device = Device { vtable: device_vtable.as_ptr(), bound: &raw mut first, gets: 0 };
+        let dev = (&raw mut device).cast::<IDirect3DDevice9>();
+        let (bound, hold) = unsafe { resolve_bound_ib(dev) };
+        assert_eq!(bound, (&raw mut first).cast::<IDirect3DIndexBuffer9>());
+        drop(hold);
+        assert_eq!(first.refs, 1);
+        device.bound = second_ptr;
+        let (bound, hold) = unsafe { resolve_bound_ib(dev) };
+        assert_eq!(device.gets, 2);
+        assert_eq!(bound, second_ptr.cast::<IDirect3DIndexBuffer9>());
+        assert_eq!(second.refs, 2);
+        unsafe { com_release(second_ptr) };
+        assert_eq!(second.refs, 1);
+        drop(hold);
+        assert_eq!(second.refs, 0);
     }
 }
 

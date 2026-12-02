@@ -45,7 +45,7 @@ use crate::ffi::d3d9::{
     dev_end_scene, dev_get_creation_parameters, dev_set_fvf, dev_set_pixel_shader,
     dev_set_render_state, dev_set_sampler_state, dev_set_texture, dev_set_texture_stage_state,
     dev_set_vertex_shader, dev_set_viewport, failed, state_block_apply, state_block_capture,
-    succeeded, D3DBLENDOP_ADD, D3DBLEND_INVSRCALPHA, D3DBLEND_SRCALPHA, D3DCOLOR, D3DCULL_NONE,
+    D3DBLENDOP_ADD, D3DBLEND_INVSRCALPHA, D3DBLEND_SRCALPHA, D3DCOLOR, D3DCULL_NONE,
     D3DDEVICE_CREATION_PARAMETERS, D3DFVF_DIFFUSE, D3DFVF_TEX1, D3DFVF_XYZRHW, D3DPT_TRIANGLELIST,
     D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_BLENDOP, D3DRS_COLORWRITEENABLE,
     D3DRS_CULLMODE, D3DRS_DESTBLEND, D3DRS_FOGENABLE, D3DRS_LIGHTING, D3DRS_SCISSORTESTENABLE,
@@ -1556,7 +1556,11 @@ pub unsafe fn render_overlay_on_present(dev: *mut IDirect3DDevice9) {
         if failed(state_block_capture(st.state_block)) {
             return false;
         }
-        let began = succeeded(dev_begin_scene(dev));
+        if failed(dev_begin_scene(dev)) {
+            // No render state has been changed yet. Do not draw outside a
+            // scene or issue an unmatched EndScene after a failed BeginScene.
+            return false;
+        }
         let vp = D3DVIEWPORT9 {
             x: 0,
             y: 0,
@@ -1586,9 +1590,7 @@ pub unsafe fn render_overlay_on_present(dev: *mut IDirect3DDevice9) {
 
         st.draw_list.flush(dev, st.font_atlas.as_ref());
 
-        if began {
-            let _ = dev_end_scene(dev);
-        }
+        let _ = dev_end_scene(dev);
         let _ = state_block_apply(st.state_block);
         invalidate_vertex_range_shadow_state();
         invalidate_shadow_render_targets();
