@@ -1,5 +1,8 @@
 use crate::bridge::vehicle_pbr::queue_vehicle_pbr;
-use crate::bridge::vram_guard::{defer_com_release, DEFAULT_RETIRE_DELAY_FRAMES};
+use crate::bridge::vram_guard::{
+    defer_com_release, is_transition_cooldown_active, try_acquire_heavy_texture_budget,
+    DEFAULT_RETIRE_DELAY_FRAMES,
+};
 use crate::ffi::d3d9::{
     com_add_ref, com_release, dev_create_texture, dev_get_pixel_shader_constant_f,
     dev_get_render_state, dev_get_texture, failed, res_get_type, succeeded, tex_get_level_count,
@@ -455,9 +458,19 @@ pub unsafe fn prepare_vehicle_paint(
         std::ptr::null_mut()
     };
 
-    // Bounded to one managed-memory decode/bake (or validation) per frame.
+    // Bounded to one heavy texture bake/upload per frame GLOBALLY across V22-PAINT, V28-ATLAS,
+    // and V36-FACADE, and strictly deferred during Device::Reset / camera_cut / 3D-entry cooldown
+    // so ROP & bridge are never saturated while DLFG rebuilds its swapchain.
     // Never lock DEFAULT resources or a render target. No GetRenderTargetData.
-    if state.built_frame == frame {
+    if state.built_frame == frame || is_transition_cooldown_active() {
+        state.budget_misses += 1;
+        state.status = "frame-budget";
+        if let Some(idx) = found {
+            return state.cache[idx].result;
+        }
+        return std::ptr::null_mut();
+    }
+    if found.is_none() && !try_acquire_heavy_texture_budget(frame) {
         state.budget_misses += 1;
         state.status = "frame-budget";
         return std::ptr::null_mut();
@@ -486,6 +499,11 @@ pub unsafe fn prepare_vehicle_paint(
             state.hits += 1;
             state.status = "validated";
             return res;
+        }
+        if !try_acquire_heavy_texture_budget(frame) {
+            state.budget_misses += 1;
+            state.status = "frame-budget";
+            return state.cache[idx].result;
         }
         if !read_sources(&mut inputs, &mut hash, true) {
             return on_failure(&mut state);

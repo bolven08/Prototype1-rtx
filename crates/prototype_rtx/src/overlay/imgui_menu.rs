@@ -14,6 +14,7 @@
 // - Cleanly yields `Alt+X` to Remix UI (auto-closing this overlay so both menus never fight).
 // - Full `invalidate_overlay_device_objects()` releases the StateBlock and font texture on `Reset`.
 
+use crate::bridge::api_lights::{last_filtered_road_fill_count, request_engine_lights_dump};
 use crate::bridge::facade_glow::facade_glow_telemetry_snapshot;
 use crate::bridge::hooks::{
     enter_internal_draw, invalidate_shadow_render_targets, main_target_dimensions,
@@ -24,6 +25,9 @@ use crate::bridge::remix_api_client::{
 use crate::bridge::render_performance::live_perf_snapshot;
 use crate::bridge::submission_diagnostics::{
     query_throttle_counters, query_throttle_enabled, set_query_throttle_enabled,
+};
+use crate::bridge::sun_bridge::{
+    set_sun_config, sun_bridge_live_status, sun_config, SunSource,
 };
 use crate::bridge::texture_bridge::{
     particle_telemetry_snapshot, particles_config, reload_all_ini_settings,
@@ -66,6 +70,12 @@ use crate::overlay::input_hook::{
 };
 use crate::overlay::ttf_font::{TtfFontAtlas, DEFAULT_FONT_PIXEL_HEIGHT};
 use crate::policy::ini_codec::{update_ini_text, IniSettingsBundle};
+use crate::street_lamps::{
+    add_selected_picker_as_profile, is_picker_active, kelvin_to_rgb, picker_match_tex_hash,
+    picker_snapshot, picker_test_y, request_picker_refresh, set_picker_active,
+    set_picker_match_tex_hash, set_picker_selected, set_picker_test_y, set_street_lamps_config,
+    street_lamps_config, street_lamps_telemetry, StreetLampProfile,
+};
 use crate::sync::SrwLock;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering};
@@ -420,6 +430,7 @@ struct OverlayState {
     win_w: f32,
     win_h: f32,
     active_tab: usize,
+    lamp_profile_idx: usize,
     dragging: bool,
     drag_off_x: f32,
     drag_off_y: f32,
@@ -440,15 +451,16 @@ impl OverlayState {
     fn new() -> Self {
         Self {
             win_x: 48.0,
-            win_y: 44.0,
-            win_w: 800.0,
-            win_h: 668.0,
+            win_y: 36.0,
+            win_w: 860.0,
+            win_h: 720.0,
             active_tab: 0,
+            lamp_profile_idx: 0,
             dragging: false,
             drag_off_x: 0.0,
             drag_off_y: 0.0,
             active_slider_id: 0,
-            status_msg: String::from("Готово • Insert / F10: меню • F9: перезагрузка INI"),
+            status_msg: String::from("Готово • Insert / F10: меню • F9: INI • F11: [LIGHT-DUMP]"),
             hotkey_prev_ins: false,
             hotkey_prev_f10: false,
             state_block: std::ptr::null_mut(),
@@ -845,14 +857,126 @@ impl<'a> UiCtx<'a> {
         }
         changed
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slider_f32_step(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        val: &mut f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        fmt_val: impl FnOnce(f32) -> String,
+    ) -> bool {
+        let id = self.alloc_id();
+        let h = 23.0;
+        let label_w = (w * 0.43).min(176.0);
+        let val_w = 56.0;
+        let track_x = x + label_w;
+        let track_w = (w - label_w - val_w - 6.0).max(40.0);
+        let track_y = y + 6.0;
+        let track_h = 11.0;
+
+        let th = DrawList::text_height(self.font, 0.88);
+        self.dl
+            .text(self.font, x + 2.0, y + (h - th) * 0.5, 0.88, COL_TEXT, label);
+        self.dl.rect(track_x, track_y, track_w, track_h, COL_TRACK);
+        self.dl.border(track_x, track_y, track_w, track_h, 1.0, COL_BORDER);
+
+        let hov = point_in(self.mx, self.my, track_x - 3.0, y, track_w + 6.0, h);
+        let mut changed = false;
+        if hov && self.clicked {
+            *self.active_slider = id;
+        }
+        if *self.active_slider == id && self.down {
+            let t = ((self.mx - track_x) / track_w.max(1.0)).clamp(0.0, 1.0);
+            let mut new_v = min + t * (max - min);
+            if step > 1e-6 {
+                new_v = ((new_v - min) / step).round() * step + min;
+            }
+            new_v = new_v.clamp(min, max);
+            if (new_v - *val).abs() > 1e-4 {
+                *val = new_v;
+                changed = true;
+            }
+        }
+
+        let frac = ((*val - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
+        self.dl.rect(
+            track_x + 1.0,
+            track_y + 1.0,
+            (track_w - 2.0) * frac,
+            track_h - 2.0,
+            COL_TAB_ACT,
+        );
+        let knob_x = track_x + frac * (track_w - 7.0);
+        self.dl
+            .rect(knob_x, track_y - 2.0, 7.0, track_h + 4.0, COL_ACCENT);
+
+        let vtxt = fmt_val(*val);
+        self.dl.text(
+            self.font,
+            track_x + track_w + 6.0,
+            y + (h - th) * 0.5,
+            0.88,
+            COL_ACCENT,
+            &vtxt,
+        );
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nudge_slider_f32(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        val: &mut f32,
+        min: f32,
+        max: f32,
+        step: f32,
+    ) -> bool {
+        let btn_w = 20.0;
+        let slider_w = (w - btn_w * 2.0 - 6.0).max(120.0);
+        let mut changed = self.slider_f32_step(
+            x,
+            y,
+            slider_w,
+            label,
+            val,
+            min,
+            max,
+            step,
+            |v| format!("{v:.2}"),
+        );
+        let bx1 = x + slider_w + 2.0;
+        let bx2 = bx1 + btn_w + 2.0;
+        if self.button(bx1, y + 1.0, btn_w, 21.0, "-", COL_BTN) {
+            *val = ((*val - step) / step).round() * step;
+            *val = val.clamp(min, max);
+            changed = true;
+        }
+        if self.button(bx2, y + 1.0, btn_w, 21.0, "+", COL_BTN) {
+            *val = ((*val + step) / step).round() * step;
+            *val = val.clamp(min, max);
+            changed = true;
+        }
+        changed
+    }
 }
 
 fn current_settings_bundle() -> IniSettingsBundle {
     IniSettingsBundle {
         visibility_mode: current_visibility_mode(),
         smart360: smart360_config_snapshot(),
+        sun: sun_config(),
         particles: particles_config(),
         remix_api: remix_api_config(),
+        street_lamps: street_lamps_config(),
         route_facade_glow: route_facade_glow_enabled(),
         route_window_glow: route_window_glow_enabled(),
         fix_vertex_buffer_range: vertex_range_guard_enabled(),
@@ -863,8 +987,10 @@ fn current_settings_bundle() -> IniSettingsBundle {
 fn apply_settings_bundle(b: &IniSettingsBundle) {
     configure_smart360(b.smart360);
     set_visibility_mode(b.visibility_mode);
+    set_sun_config(b.sun);
     set_particles_config(b.particles);
     set_remix_api_config(b.remix_api);
+    set_street_lamps_config(b.street_lamps.clone());
     set_route_facade_glow_enabled(b.route_facade_glow);
     set_route_window_glow_enabled(b.route_window_glow);
     set_vertex_range_guard_enabled(b.fix_vertex_buffer_range);
@@ -924,8 +1050,8 @@ fn poll_fallback_hotkeys(st: &mut OverlayState) {
 
 fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool {
     // Clamp window cleanly inside smaller viewports while staying crisp & roomy at 1080p/1440p.
-    st.win_w = 800.0f32.min((screen_w - 24.0).max(520.0));
-    st.win_h = 668.0f32.min((screen_h - 24.0).max(460.0));
+    st.win_w = 860.0f32.min((screen_w - 24.0).max(520.0));
+    st.win_h = 720.0f32.min((screen_h - 24.0).max(460.0));
     st.win_x = st.win_x.clamp(8.0, (screen_w - st.win_w - 8.0).max(8.0));
     st.win_y = st.win_y.clamp(8.0, (screen_h - st.win_h - 8.0).max(8.0));
 
@@ -999,16 +1125,17 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
         "×",
     );
 
-    // 4-Tab Bar
-    const TABS: [&str; 4] = [
-        "1: Remix API & Stage 0",
-        "2: Мир и Smart 360°",
+    // 5-Tab Bar
+    const TABS: [&str; 5] = [
+        "1: Remix API",
+        "2: Мир / 360°",
         "3: Частицы",
-        "4: Диагностика и INI",
+        "4: Уличные фонари",
+        "5: Диагностика",
     ];
     let tab_y = wy + title_h + 8.0;
     let tab_h = 30.0;
-    let tab_w = (ww - 28.0 - 18.0) / 4.0;
+    let tab_w = (ww - 28.0 - 24.0) / 5.0;
     for (i, label) in TABS.iter().enumerate() {
         let tx = wx + 14.0 + (i as f32) * (tab_w + 6.0);
         let hov = point_in(mx, my, tx, tab_y, tab_w, tab_h);
@@ -1024,13 +1151,13 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
         };
         st.draw_list.rect(tx, tab_y, tab_w, tab_h, col);
         st.draw_list.border(tx, tab_y, tab_w, tab_h, 1.0, COL_BORDER);
-        let tw = DrawList::measure_text(font, 0.94, label);
-        let th = DrawList::text_height(font, 0.94);
+        let tw = DrawList::measure_text(font, 0.90, label);
+        let th = DrawList::text_height(font, 0.90);
         st.draw_list.text(
             font,
-            tx + ((tab_w - tw) * 0.5).max(6.0),
+            tx + ((tab_w - tw) * 0.5).max(4.0),
             tab_y + (tab_h - th) * 0.5,
-            0.94,
+            0.90,
             COL_TEXT,
             label,
         );
@@ -1055,31 +1182,140 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
 
     match st.active_tab {
         0 => {
-            // TAB 1: Remix API, Stage 0 Static FFP Bypass & Lights
+            // TAB 1: Remix API, Sky/Numos ToD Sync, Stage 0 Static FFP Bypass & Lights
             let mut cfg = remix_api_config();
             let mut dirty = false;
+            let mut scfg = sun_config();
+            let mut sun_dirty = false;
+            let sun_st = sun_bridge_live_status();
 
-            ui.text(content_x, y, 0.96, COL_ACCENT, "V60 Stage 0 — FFP Static Bypass (A/B тест)");
-            y += 22.0;
-            ui.dl.rect(content_x, y, content_w, 30.0, COL_PANEL);
-            ui.dl.border(content_x, y, content_w, 30.0, 1.0, COL_BORDER);
+            ui.text(content_x, y, 0.94, COL_ACCENT, "V60 Stage 0 — FFP Static Bypass (A/B тест)");
+            y += 20.0;
+            ui.dl.rect(content_x, y, content_w, 28.0, COL_PANEL);
+            ui.dl.border(content_x, y, content_w, 28.0, 1.0, COL_BORDER);
             dirty |= ui.checkbox(
                 content_x + 4.0,
-                y + 3.0,
+                y + 2.0,
                 content_w - 8.0,
                 "StaticFfpBypass (SetVS=NULL + SetPS=NULL для чистой статики города)",
                 &mut cfg.static_ffp_bypass,
             );
-            y += 38.0;
+            y += 34.0;
 
-            ui.text(content_x, y, 0.96, COL_ACCENT, "Категории Remix API 1.0.0");
-            y += 22.0;
+            // Live Sky & Numos ToD Sync section
+            ui.text(content_x, y, 0.94, COL_ACCENT, "Небо Remix и синхронизация таймцикла (Original / Numos)");
+            y += 20.0;
+            ui.dl.rect(content_x, y, content_w, 26.0, COL_PANEL);
+            ui.dl.border(content_x, y, content_w, 26.0, 1.0, COL_BORDER);
+            let sky_mode_name = if sun_st.sky_mode < 0 {
+                "Ожидание sky_reader"
+            } else if sun_st.sky_mode == 0 {
+                "Original (skyMode=0)"
+            } else {
+                "Numos (skyMode=1)"
+            };
+            let sync_state_str = if !scfg.enabled {
+                "Выкл"
+            } else if sun_st.sky_mode > 0 && !scfg.sync_numos {
+                "Numos ручной"
+            } else if sun_st.sync_active {
+                "Активна"
+            } else {
+                "Ожидание сэмпла"
+            };
+            let src_name = match sun_st.source {
+                SunSource::None => "None",
+                SunSource::Skydome => "Skydome",
+                SunSource::EngineToD => "Engine ToD",
+            };
+            let sky_strip = if sun_st.source != SunSource::None {
+                if sun_st.numos_active {
+                    format!(
+                        "Режим: {} | Синхр.: {} | Ист.: {} | elev: {:+.1}° (Numos {:+.1}°) | rot: {:.0}°",
+                        sky_mode_name,
+                        sync_state_str,
+                        src_name,
+                        sun_st.elevation_deg,
+                        sun_st.numos_elevation_deg,
+                        sun_st.rotation_deg
+                    )
+                } else {
+                    format!(
+                        "Режим: {} | Синхр.: {} | Ист.: {} | elev: {:+.1}° | rot: {:.0}° | upd: {}",
+                        sky_mode_name,
+                        sync_state_str,
+                        src_name,
+                        sun_st.elevation_deg,
+                        sun_st.rotation_deg,
+                        sun_st.updates
+                    )
+                }
+            } else {
+                format!(
+                    "Режим: {} | Синхр.: {} | Источник: {}",
+                    sky_mode_name, sync_state_str, src_name
+                )
+            };
+            let sky_col = if sun_st.sync_active {
+                COL_OK
+            } else if !scfg.enabled || (sun_st.sky_mode > 0 && !scfg.sync_numos) {
+                COL_WARN
+            } else {
+                COL_DIM
+            };
+            ui.text(content_x + 8.0, y + 5.0, 0.86, sky_col, &sky_strip);
+            y += 29.0;
+
+            sun_dirty |= ui.checkbox(
+                content_x,
+                y,
+                col_w,
+                "Sun Sync (синхронизация солнца)",
+                &mut scfg.enabled,
+            );
+            sun_dirty |= ui.checkbox(
+                col2_x,
+                y,
+                col_w,
+                "SyncNumos (синхронизация неба Numos)",
+                &mut scfg.sync_numos,
+            );
+            y += 25.0;
+            sun_dirty |= ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "Numos яркость солнца",
+                &mut scfg.numos_intensity_scale,
+                0.20,
+                3.00,
+                0.05,
+                |v| format!("{v:.2}x"),
+            );
+            sun_dirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "Orig. RadianceScale",
+                &mut scfg.radiance_scale,
+                0.20,
+                6.00,
+                0.10,
+                |v| format!("{v:.2}"),
+            );
+            y += 29.0;
+            if sun_dirty {
+                set_sun_config(scfg);
+            }
+
+            ui.text(content_x, y, 0.94, COL_ACCENT, "Категории Remix API 1.0.0");
+            y += 20.0;
             dirty |= ui.checkbox(content_x, y, col_w, "ApiCameraEnabled", &mut cfg.api_camera_enabled);
             dirty |= ui.checkbox(col2_x, y, col_w, "ApiCameraCutEnabled", &mut cfg.api_camera_cut_enabled);
-            y += 26.0;
+            y += 24.0;
             dirty |= ui.checkbox(content_x, y, col_w, "ApiLightsEnabled", &mut cfg.api_lights_enabled);
             dirty |= ui.checkbox(col2_x, y, col_w, "ApiAtmosphereEnabled", &mut cfg.api_atmosphere_enabled);
-            y += 26.0;
+            y += 24.0;
             dirty |= ui.checkbox(
                 content_x,
                 y,
@@ -1094,32 +1330,169 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
                 "SplitVehicleHeadlights",
                 &mut cfg.lights_split_vehicle_headlights,
             );
-            y += 26.0;
+            y += 24.0;
             dirty |= ui.checkbox(content_x, y, col_w, "SyncFog", &mut cfg.atmosphere_sync_fog);
             dirty |= ui.checkbox(col2_x, y, col_w, "SyncColorGrade", &mut cfg.atmosphere_sync_color_grade);
-            y += 32.0;
+            y += 24.0;
+            dirty |= ui.checkbox(
+                content_x,
+                y,
+                content_w,
+                "FilterRoadFillPoints (анонимные статические fill-сферы города; витрины/входы/фары/взрывы сохраняются)",
+                &mut cfg.lights_filter_road_fill,
+            );
+            y += 24.0;
+            dirty |= ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "RoadFill MinRange",
+                &mut cfg.lights_road_fill_min_range,
+                4.0,
+                60.0,
+                1.0,
+                |v| format!("{v:.0}м"),
+            );
+            dirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "RoadFill MaxSat",
+                &mut cfg.lights_road_fill_max_saturation,
+                0.02,
+                0.85,
+                0.02,
+                |v| format!("{v:.2}"),
+            );
+            y += 27.0;
 
-            ui.text(content_x, y, 0.96, COL_ACCENT, "Настройка света и атмосферы");
-            y += 22.0;
-            dirty |= ui.slider_u32(content_x, y, content_w, "LightsMaxCount", &mut cfg.lights_max_count, 0, 128);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "LightsRadius (m)", &mut cfg.lights_radius, 30.0, 260.0);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "RearLightsRadius (m)", &mut cfg.rear_lights_radius, 0.0, 180.0);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "PointIntensityScale", &mut cfg.point_light_intensity_scale, 0.1, 4.0);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "SpotIntensityScale", &mut cfg.spot_light_intensity_scale, 0.1, 4.0);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "PointRadiusScale", &mut cfg.point_light_radius_scale, 0.2, 3.0);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "SpotRadiusScale", &mut cfg.spot_light_radius_scale, 0.2, 3.0);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "VolumetricScale", &mut cfg.light_volumetric_scale, 0.0, 4.0);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "FogColorStrength", &mut cfg.atmosphere_fog_color_strength, 0.0, 2.0);
-            y += 27.0;
-            dirty |= ui.slider_f32(content_x, y, content_w, "GradeStrength", &mut cfg.atmosphere_grade_strength, 0.0, 1.0);
+            ui.text(content_x, y, 0.94, COL_ACCENT, "Настройка света и атмосферы");
+            y += 20.0;
+            let mut lmax_f = cfg.lights_max_count as f32;
+            if ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "LightsMaxCount",
+                &mut lmax_f,
+                0.0,
+                128.0,
+                1.0,
+                |v| format!("{v:.0}"),
+            ) {
+                cfg.lights_max_count = lmax_f.round().clamp(0.0, 128.0) as u32;
+                dirty = true;
+            }
+            dirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "LightsRadius",
+                &mut cfg.lights_radius,
+                30.0,
+                260.0,
+                5.0,
+                |v| format!("{v:.0}м"),
+            );
+            y += 24.0;
+            dirty |= ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "RearLightsRadius",
+                &mut cfg.rear_lights_radius,
+                0.0,
+                180.0,
+                5.0,
+                |v| format!("{v:.0}м"),
+            );
+            dirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "VolumetricScale",
+                &mut cfg.light_volumetric_scale,
+                0.0,
+                4.0,
+                0.05,
+                |v| format!("{v:.2}"),
+            );
+            y += 24.0;
+            dirty |= ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "PointIntensity",
+                &mut cfg.point_light_intensity_scale,
+                0.1,
+                4.0,
+                0.05,
+                |v| format!("{v:.2}"),
+            );
+            dirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "SpotIntensity",
+                &mut cfg.spot_light_intensity_scale,
+                0.1,
+                4.0,
+                0.05,
+                |v| format!("{v:.2}"),
+            );
+            y += 24.0;
+            dirty |= ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "PointRadiusScale",
+                &mut cfg.point_light_radius_scale,
+                0.2,
+                3.0,
+                0.05,
+                |v| format!("{v:.2}"),
+            );
+            dirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "SpotRadiusScale",
+                &mut cfg.spot_light_radius_scale,
+                0.2,
+                3.0,
+                0.05,
+                |v| format!("{v:.2}"),
+            );
+            y += 24.0;
+            dirty |= ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "FogColorStrength",
+                &mut cfg.atmosphere_fog_color_strength,
+                0.0,
+                2.0,
+                0.05,
+                |v| format!("{v:.2}"),
+            );
+            dirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "GradeStrength",
+                &mut cfg.atmosphere_grade_strength,
+                0.0,
+                1.0,
+                0.05,
+                |v| format!("{v:.2}"),
+            );
+            y += 28.0;
+            if ui.button(content_x, y, 240.0, 26.0, "Dump Nearest Lights (F11)", COL_TAB_ACT) {
+                let _ = request_engine_lights_dump();
+                st.status_msg = String::from(
+                    "[LIGHT-DUMP] Запланирован срез топ-15 ближайших ламп в prototype_rtx.log",
+                );
+            }
             if dirty {
                 set_remix_api_config(cfg);
             }
@@ -1295,8 +1668,762 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
             y += 24.0;
             ui.text(content_x, y, 0.94, COL_DIM, &l2);
         }
+        3 => {
+            // TAB 4: Dynamic Street Lamps (Remix API 1.0.0) + Visual Pole Picker + Profile Editor
+            let mut lcfg = street_lamps_config();
+            let mut ldirty = false;
+            let tel = street_lamps_telemetry();
+
+            // 1. Live telemetry strip
+            ui.dl.rect(content_x, y, content_w, 26.0, COL_PANEL);
+            ui.dl.border(content_x, y, content_w, 26.0, 1.0, COL_BORDER);
+            let tel_line = if tel.has_sky_signal {
+                format!(
+                    "Солнце: {:+.1}° | Ярк. c3: {:.2} | Сигнал: {:.2} | Ночь: {:.2} | Столбов: {} | API ламп: {} (гл. {} + плаф. {})",
+                    tel.sun_elevation_deg,
+                    tel.raw_sun_luma,
+                    tel.solar_signal,
+                    tel.night_factor,
+                    tel.poles_detected,
+                    tel.active_api_lights,
+                    tel.main_emitters,
+                    tel.bulb_emitters
+                )
+            } else {
+                format!(
+                    "Небо: ожидание сэмпла | Ночь: {:.2} | Столбов: {} | API ламп: {} | Маркеров: {}",
+                    tel.night_factor,
+                    tel.poles_detected,
+                    tel.active_api_lights,
+                    tel.picker_marker_count
+                )
+            };
+            let tel_col = if lcfg.force_on || lcfg.override_night_factor >= 0.0 {
+                COL_WARN
+            } else if tel.active_api_lights > 0 {
+                COL_OK
+            } else {
+                COL_DIM
+            };
+            ui.text(content_x + 8.0, y + 5.0, 0.86, tel_col, &tel_line);
+            y += 32.0;
+
+            // 2. Global settings (2-column compact layout)
+            ldirty |= ui.checkbox(
+                content_x,
+                y,
+                col_w,
+                "Включить уличные фонари",
+                &mut lcfg.enabled,
+            );
+            ldirty |= ui.checkbox(
+                col2_x,
+                y,
+                col_w,
+                "Тест днём (ForceOn)",
+                &mut lcfg.force_on,
+            );
+            y += 25.0;
+
+            let mut max_cnt_f = lcfg.max_count as f32;
+            if ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "Макс. кол-во ламп",
+                &mut max_cnt_f,
+                0.0,
+                96.0,
+                1.0,
+                |v| format!("{:.0}", v),
+            ) {
+                lcfg.max_count = max_cnt_f.round().clamp(0.0, 96.0) as u32;
+                ldirty = true;
+            }
+            ldirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "Дальность (м)",
+                &mut lcfg.max_distance,
+                20.0,
+                250.0,
+                5.0,
+                |v| format!("{:.0}м", v),
+            );
+            y += 25.0;
+
+            ldirty |= ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "Общая яркость",
+                &mut lcfg.intensity_scale,
+                0.10,
+                4.00,
+                0.05,
+                |v| format!("x{:.2}", v),
+            );
+            let mut ov_slider = if lcfg.override_night_factor < 0.0 {
+                -0.05
+            } else {
+                lcfg.override_night_factor
+            };
+            if ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "Ручная ночь (-1=авто)",
+                &mut ov_slider,
+                -0.05,
+                1.00,
+                0.05,
+                |v| {
+                    if v < 0.0 {
+                        String::from("Авто")
+                    } else {
+                        format!("{v:.2}")
+                    }
+                },
+            ) {
+                lcfg.override_night_factor = if ov_slider < 0.0 { -1.0 } else { ov_slider };
+                ldirty = true;
+            }
+            y += 25.0;
+
+            ldirty |= ui.slider_f32_step(
+                content_x,
+                y,
+                col_w,
+                "Начало сумерек",
+                &mut lcfg.dusk_start,
+                0.05,
+                1.50,
+                0.02,
+                |v| format!("{v:.2}"),
+            );
+            ldirty |= ui.slider_f32_step(
+                col2_x,
+                y,
+                col_w,
+                "Полная ночь",
+                &mut lcfg.night_full,
+                0.00,
+                1.00,
+                0.02,
+                |v| format!("{v:.2}"),
+            );
+            y += 30.0;
+
+            // 3. Mode bar: Visual Pole Picker toggle + Save INI shortcut
+            let mut picker_on = is_picker_active();
+            if ui.checkbox(
+                content_x,
+                y,
+                295.0,
+                "Режим поиска столбов (Picker)",
+                &mut picker_on,
+            ) {
+                set_picker_active(picker_on);
+                st.status_msg = if picker_on {
+                    String::from("Picker ВКЛ — наведите камеру на столб и кликните строку в таблице")
+                } else {
+                    String::from("Picker ВЫКЛ — редактор профилей фонарей")
+                };
+            }
+            if picker_on {
+                if ui.button(content_x + 300.0, y, 82.0, 24.0, "Обновить", COL_BTN) {
+                    request_picker_refresh();
+                }
+                let mut py = picker_test_y();
+                if ui.slider_f32_step(
+                    content_x + 388.0,
+                    y,
+                    188.0,
+                    "Маркер Y",
+                    &mut py,
+                    -2.0,
+                    18.0,
+                    0.25,
+                    |v| format!("{v:.2}м"),
+                ) {
+                    set_picker_test_y(py);
+                }
+            }
+            if ui.button(
+                content_x + content_w - 246.0,
+                y,
+                246.0,
+                24.0,
+                "Сохранить в prototype_rtx.ini",
+                COL_TAB_ACT,
+            ) {
+                if ldirty {
+                    set_street_lamps_config(lcfg.clone());
+                    ldirty = false;
+                }
+                st.status_msg = save_current_to_ini();
+            }
+            y += 32.0;
+
+            if picker_on {
+                // === VISUAL POLE PICKER TABLE ===
+                let (cands, selected_sig) = picker_snapshot();
+                ui.text(
+                    content_x,
+                    y,
+                    0.88,
+                    COL_WARN,
+                    "Клик по строке вешает яркий пурпурный маркер-лампу на ВСЕ инстансы этого меша:",
+                );
+                y += 20.0;
+
+                // Table header
+                let row_h = 23.0;
+                ui.dl.rect(content_x, y, content_w, row_h, COL_HEADER);
+                ui.dl.border(content_x, y, content_w, row_h, 1.0, COL_BORDER);
+                ui.text(content_x + 8.0, y + 4.0, 0.85, COL_ACCENT, "NumVertices");
+                ui.text(content_x + 120.0, y + 4.0, 0.85, COL_ACCENT, "PrimCount");
+                ui.text(content_x + 232.0, y + 4.0, 0.85, COL_ACCENT, "TexHash (диффуз)");
+                ui.text(content_x + 478.0, y + 4.0, 0.85, COL_ACCENT, "Дист.");
+                ui.text(content_x + 564.0, y + 4.0, 0.85, COL_ACCENT, "От луча");
+                ui.text(content_x + 662.0, y + 4.0, 0.85, COL_ACCENT, "Инстансы");
+                y += row_h;
+
+                const MAX_VISIBLE_ROWS: usize = 11;
+                if cands.is_empty() {
+                    ui.dl.rect(content_x, y, content_w, 60.0, COL_PANEL);
+                    ui.dl.border(content_x, y, content_w, 60.0, 1.0, COL_BORDER);
+                    ui.text(
+                        content_x + 12.0,
+                        y + 20.0,
+                        0.90,
+                        COL_DIM,
+                        "Ожидание пропов рядом с камерой (подойдите к столбу на 5-40 м и закройте/откройте меню или нажмите «Обновить»)",
+                    );
+                    y += 66.0;
+                } else {
+                    for (ri, cand) in cands.iter().take(MAX_VISIBLE_ROWS).enumerate() {
+                        let is_sel = selected_sig == Some(cand.sig);
+                        let hov = point_in(mx, my, content_x, y, content_w, row_h);
+                        let bg = if is_sel {
+                            d3dcolor_argb(230, 132, 34, 128)
+                        } else if hov {
+                            COL_TAB_HOV
+                        } else if ri % 2 == 0 {
+                            COL_PANEL
+                        } else {
+                            d3dcolor_argb(150, 26, 34, 48)
+                        };
+                        ui.dl.rect(content_x, y, content_w, row_h, bg);
+                        ui.dl.border(content_x, y, content_w, row_h, 1.0, d3dcolor_argb(110, 72, 110, 168));
+                        if hov && clicked {
+                            if is_sel {
+                                set_picker_selected(None);
+                                st.status_msg = String::from("Маркер снят");
+                            } else {
+                                set_picker_selected(Some(cand.sig));
+                                st.status_msg = format!(
+                                    "Маркер на Vtx={} Prim={} ({} шт.) — осмотрите столбы на экране",
+                                    cand.sig.num_vertices, cand.sig.prim_count, cand.instance_count
+                                );
+                            }
+                        }
+                        let row_col = if is_sel { COL_TEXT } else { COL_DIM };
+                        ui.text(content_x + 8.0, y + 4.0, 0.86, COL_TEXT, &cand.sig.num_vertices.to_string());
+                        ui.text(content_x + 120.0, y + 4.0, 0.86, COL_TEXT, &cand.sig.prim_count.to_string());
+                        let tex_s = if cand.sig.tex_hash == 0 {
+                            String::from("0 (нет)")
+                        } else {
+                            format!("{:016X}", cand.sig.tex_hash)
+                        };
+                        ui.text(content_x + 232.0, y + 4.0, 0.86, row_col, &tex_s);
+                        ui.text(content_x + 478.0, y + 4.0, 0.86, row_col, &format!("{:.1}м", cand.min_distance));
+                        ui.text(content_x + 564.0, y + 4.0, 0.86, row_col, &format!("{:.1}м", cand.min_ray_dist));
+                        ui.text(content_x + 662.0, y + 4.0, 0.86, COL_OK, &format!("{} шт.", cand.instance_count));
+                        y += row_h;
+                    }
+                    y += 8.0;
+                }
+
+                // Picker action bar
+                let mut match_tex = picker_match_tex_hash();
+                if ui.checkbox(
+                    content_x,
+                    y + 3.0,
+                    252.0,
+                    "Матчить текстуру (TexHash)",
+                    &mut match_tex,
+                ) {
+                    set_picker_match_tex_hash(match_tex);
+                }
+                let add_fill = if selected_sig.is_some() {
+                    COL_TAB_ACT
+                } else {
+                    COL_TAB
+                };
+                if ui.button(
+                    content_x + 260.0,
+                    y,
+                    380.0,
+                    30.0,
+                    "Добавить выбранный меш как профиль фонаря",
+                    add_fill,
+                ) {
+                    if let Some(new_idx) = add_selected_picker_as_profile() {
+                        st.lamp_profile_idx = new_idx;
+                        lcfg = street_lamps_config();
+                        ldirty = false;
+                        st.status_msg = format!(
+                            "Создан профиль #{} — настройте смещение Offset и сохраните в INI",
+                            new_idx + 1
+                        );
+                    } else {
+                        st.status_msg = String::from("Сначала выберите меш столба кликом в таблице выше");
+                    }
+                }
+                if ui.button(
+                    content_x + content_w - 170.0,
+                    y,
+                    170.0,
+                    30.0,
+                    "Снять маркер",
+                    COL_BTN,
+                ) {
+                    set_picker_selected(None);
+                    st.status_msg = String::from("Тестовый маркер снят");
+                }
+            } else if lcfg.profiles.is_empty() {
+                // === EMPTY PROFILE LIST CALLOUT ===
+                ui.dl.rect(content_x, y, content_w, 130.0, COL_PANEL);
+                ui.dl.border(content_x, y, content_w, 130.0, 1.0, COL_BORDER);
+                ui.text(
+                    content_x + 14.0,
+                    y + 14.0,
+                    0.96,
+                    COL_ACCENT,
+                    "Профили уличных столбов ещё не добавлены",
+                );
+                ui.text(
+                    content_x + 14.0,
+                    y + 42.0,
+                    0.89,
+                    COL_TEXT,
+                    "1. Включите «Тест днём (ForceOn)» и «Режим поиска столбов (Picker)».",
+                );
+                ui.text(
+                    content_x + 14.0,
+                    y + 64.0,
+                    0.89,
+                    COL_TEXT,
+                    "2. Подойдите к уличному фонарю, кликните меш в таблице (загорится пурпурный маркер).",
+                );
+                ui.text(
+                    content_x + 14.0,
+                    y + 86.0,
+                    0.89,
+                    COL_TEXT,
+                    "3. Нажмите «Добавить выбранный меш как профиль фонаря» и настройте Offset.",
+                );
+                y += 142.0;
+                if ui.button(
+                    content_x,
+                    y,
+                    340.0,
+                    32.0,
+                    "Открыть Picker для поиска первого столба",
+                    COL_TAB_ACT,
+                ) {
+                    set_picker_active(true);
+                    st.status_msg = String::from("Picker ВКЛ — выберите меш уличного столба");
+                }
+            } else {
+                // === PROFILE EDITOR ===
+                let p_count = lcfg.profiles.len();
+                if st.lamp_profile_idx >= p_count {
+                    st.lamp_profile_idx = p_count - 1;
+                }
+                let pidx = st.lamp_profile_idx;
+
+                // Profile selector strip
+                if ui.button(content_x, y, 36.0, 26.0, "<", COL_BTN) {
+                    st.lamp_profile_idx = if pidx == 0 { p_count - 1 } else { pidx - 1 };
+                }
+                let header_w = content_w - 36.0 - 36.0 - 96.0 - 18.0;
+                ui.dl.rect(content_x + 42.0, y, header_w, 26.0, COL_PANEL);
+                ui.dl.border(content_x + 42.0, y, header_w, 26.0, 1.0, COL_BORDER);
+                let p_cur = &lcfg.profiles[st.lamp_profile_idx];
+                let tex_disp = if p_cur.tex_hash == 0 {
+                    String::from("любая")
+                } else {
+                    format!("{:016X}", p_cur.tex_hash)
+                };
+                let hdr_txt = format!(
+                    "Профиль {}/{}: {}  [Vtx:{}  Prim:{}  Tex:{}]",
+                    st.lamp_profile_idx + 1,
+                    p_count,
+                    p_cur.name,
+                    p_cur.num_vertices,
+                    p_cur.prim_count,
+                    tex_disp
+                );
+                ui.text(content_x + 50.0, y + 5.0, 0.88, COL_ACCENT, &hdr_txt);
+                if ui.button(content_x + 42.0 + header_w + 6.0, y, 36.0, 26.0, ">", COL_BTN) {
+                    st.lamp_profile_idx = (st.lamp_profile_idx + 1) % p_count;
+                }
+                let mut delete_current = false;
+                if ui.button(
+                    content_x + content_w - 96.0,
+                    y,
+                    96.0,
+                    26.0,
+                    "Удалить",
+                    COL_DANGER,
+                ) {
+                    delete_current = true;
+                }
+                y += 32.0;
+
+                if delete_current {
+                    let removed = lcfg.profiles.remove(st.lamp_profile_idx);
+                    if st.lamp_profile_idx >= lcfg.profiles.len() && !lcfg.profiles.is_empty() {
+                        st.lamp_profile_idx = lcfg.profiles.len() - 1;
+                    }
+                    ldirty = true;
+                    st.status_msg = format!(
+                        "Удалён профиль {} (нажмите «Сохранить в prototype_rtx.ini»)",
+                        removed.name
+                    );
+                } else {
+                    let prof = &mut lcfg.profiles[st.lamp_profile_idx];
+
+                    // Dual lamp + Local beam axis selector
+                    ldirty |= ui.checkbox(
+                        content_x,
+                        y,
+                        270.0,
+                        "Двойной фонарь (2 плафона)",
+                        &mut prof.dual_lamp,
+                    );
+                    ui.text(col2_x, y + 4.0, 0.88, COL_DIM, "Лок. ось луча:");
+                    let dir_presets: [(&str, [f32; 3]); 4] = [
+                        ("-Y", [0.0, -1.0, 0.0]),
+                        ("+Y", [0.0, 1.0, 0.0]),
+                        ("-Z", [0.0, 0.0, -1.0]),
+                        ("+Z", [0.0, 0.0, 1.0]),
+                    ];
+                    for (di, (dlabel, dvec)) in dir_presets.iter().enumerate() {
+                        let active = (prof.local_dir[0] - dvec[0]).abs() < 0.2
+                            && (prof.local_dir[1] - dvec[1]).abs() < 0.2
+                            && (prof.local_dir[2] - dvec[2]).abs() < 0.2;
+                        let bx = col2_x + 112.0 + (di as f32) * 48.0;
+                        if ui.button(
+                            bx,
+                            y,
+                            44.0,
+                            23.0,
+                            dlabel,
+                            if active { COL_TAB_ACT } else { COL_BTN },
+                        ) {
+                            prof.local_dir = *dvec;
+                            ldirty = true;
+                        }
+                    }
+                    if prof.tex_hash != 0
+                        && ui.button(
+                            content_x + content_w - 94.0,
+                            y,
+                            94.0,
+                            23.0,
+                            "Без TexHash",
+                            COL_BTN,
+                        )
+                    {
+                        prof.tex_hash = 0;
+                        ldirty = true;
+                    }
+                    y += 29.0;
+
+                    // Offset 1 (left) and Offset 2 (right when DualLamp) with 0.05m step + nudge
+                    ldirty |= ui.nudge_slider_f32(
+                        content_x,
+                        y,
+                        col_w,
+                        "Offset 1 X (м)",
+                        &mut prof.offset1[0],
+                        -10.0,
+                        10.0,
+                        0.05,
+                    );
+                    if prof.dual_lamp {
+                        ldirty |= ui.nudge_slider_f32(
+                            col2_x,
+                            y,
+                            col_w,
+                            "Offset 2 X (м)",
+                            &mut prof.offset2[0],
+                            -10.0,
+                            10.0,
+                            0.05,
+                        );
+                    } else {
+                        ui.text(
+                            col2_x + 4.0,
+                            y + 4.0,
+                            0.84,
+                            COL_DIM,
+                            "Шаг 0.05 м (кнопки -/+ для точной подгонки)",
+                        );
+                    }
+                    y += 25.0;
+
+                    ldirty |= ui.nudge_slider_f32(
+                        content_x,
+                        y,
+                        col_w,
+                        "Offset 1 Y (м)",
+                        &mut prof.offset1[1],
+                        -2.0,
+                        18.0,
+                        0.05,
+                    );
+                    if prof.dual_lamp {
+                        ldirty |= ui.nudge_slider_f32(
+                            col2_x,
+                            y,
+                            col_w,
+                            "Offset 2 Y (м)",
+                            &mut prof.offset2[1],
+                            -2.0,
+                            18.0,
+                            0.05,
+                        );
+                    } else {
+                        ui.text(
+                            col2_x + 4.0,
+                            y + 4.0,
+                            0.84,
+                            COL_DIM,
+                            "Ставьте Y чуть ниже стекла, вне козырька",
+                        );
+                    }
+                    y += 25.0;
+
+                    ldirty |= ui.nudge_slider_f32(
+                        content_x,
+                        y,
+                        col_w,
+                        "Offset 1 Z (м)",
+                        &mut prof.offset1[2],
+                        -10.0,
+                        10.0,
+                        0.05,
+                    );
+                    if prof.dual_lamp {
+                        ldirty |= ui.nudge_slider_f32(
+                            col2_x,
+                            y,
+                            col_w,
+                            "Offset 2 Z (м)",
+                            &mut prof.offset2[2],
+                            -10.0,
+                            10.0,
+                            0.05,
+                        );
+                    } else {
+                        ui.text(
+                            col2_x + 4.0,
+                            y + 4.0,
+                            0.84,
+                            COL_DIM,
+                            "Для бульварных: «Двойной фонарь» выше",
+                        );
+                    }
+                    y += 30.0;
+
+                    // Photometric parameters (Color Temp with RGB swatch, Intensity, Radius, Cone)
+                    let swatch_w = 24.0;
+                    ldirty |= ui.slider_f32_step(
+                        content_x,
+                        y,
+                        col_w - swatch_w - 4.0,
+                        "Температура (K)",
+                        &mut prof.color_temp_k,
+                        1800.0,
+                        8000.0,
+                        50.0,
+                        |v| format!("{v:.0}K"),
+                    );
+                    let rgb = kelvin_to_rgb(prof.color_temp_k);
+                    let sw_col = d3dcolor_argb(
+                        255,
+                        (rgb[0].sqrt() * 255.0).clamp(0.0, 255.0) as u32,
+                        (rgb[1].sqrt() * 255.0).clamp(0.0, 255.0) as u32,
+                        (rgb[2].sqrt() * 255.0).clamp(0.0, 255.0) as u32,
+                    );
+                    ui.dl.rect(
+                        content_x + col_w - swatch_w,
+                        y + 3.0,
+                        swatch_w,
+                        17.0,
+                        sw_col,
+                    );
+                    ui.dl.border(
+                        content_x + col_w - swatch_w,
+                        y + 3.0,
+                        swatch_w,
+                        17.0,
+                        1.0,
+                        COL_BORDER,
+                    );
+
+                    ldirty |= ui.slider_f32_step(
+                        col2_x,
+                        y,
+                        col_w,
+                        "Яркость",
+                        &mut prof.intensity,
+                        20.0,
+                        15_000.0,
+                        50.0,
+                        |v| format!("{v:.0}"),
+                    );
+                    y += 25.0;
+
+                    ldirty |= ui.slider_f32_step(
+                        content_x,
+                        y,
+                        col_w,
+                        "Радиус эмиттера",
+                        &mut prof.radius,
+                        0.04,
+                        0.60,
+                        0.01,
+                        |v| format!("{v:.2}м"),
+                    );
+                    ldirty |= ui.slider_f32_step(
+                        col2_x,
+                        y,
+                        col_w,
+                        "Угол конуса",
+                        &mut prof.cone_angle_deg,
+                        30.0,
+                        170.0,
+                        1.0,
+                        |v| format!("{v:.0}°"),
+                    );
+                    y += 25.0;
+
+                    ldirty |= ui.slider_f32_step(
+                        content_x,
+                        y,
+                        col_w,
+                        "Мягкость конуса",
+                        &mut prof.cone_softness,
+                        0.05,
+                        1.00,
+                        0.02,
+                        |v| format!("{v:.2}"),
+                    );
+                    ldirty |= ui.slider_f32_step(
+                        col2_x,
+                        y,
+                        col_w,
+                        "Объёмный туман",
+                        &mut lcfg.volumetric_scale,
+                        0.0,
+                        15.0,
+                        0.25,
+                        |v| format!("{v:.2}"),
+                    );
+                    y += 30.0;
+
+                    // BulbGlow bordered subpanel
+                    ui.dl.rect(content_x, y, content_w, 60.0, COL_PANEL);
+                    ui.dl.border(content_x, y, content_w, 60.0, 1.0, COL_BORDER);
+                    ldirty |= ui.checkbox(
+                        content_x + 6.0,
+                        y + 4.0,
+                        col_w - 6.0,
+                        "Подсветка плафона (BulbGlow — 0% днём)",
+                        &mut prof.bulb_glow_enabled,
+                    );
+                    ldirty |= ui.slider_f32_step(
+                        col2_x,
+                        y + 4.0,
+                        col_w - 6.0,
+                        "Сдвиг к стеклу",
+                        &mut prof.bulb_glow_offset,
+                        -0.30,
+                        0.35,
+                        0.01,
+                        |v| format!("{v:+.2}м"),
+                    );
+                    ldirty |= ui.slider_f32_step(
+                        content_x + 6.0,
+                        y + 31.0,
+                        col_w - 10.0,
+                        "Яркость BulbGlow",
+                        &mut prof.bulb_glow_intensity,
+                        0.0,
+                        2500.0,
+                        10.0,
+                        |v| format!("{v:.0}"),
+                    );
+                    ldirty |= ui.slider_f32_step(
+                        col2_x,
+                        y + 31.0,
+                        col_w - 6.0,
+                        "Радиус BulbGlow",
+                        &mut prof.bulb_glow_radius,
+                        0.04,
+                        0.30,
+                        0.01,
+                        |v| format!("{v:.2}м"),
+                    );
+                    y += 68.0;
+
+                    // Bottom profile helper buttons
+                    if prof.dual_lamp
+                        && ui.button(
+                            content_x,
+                            y,
+                            246.0,
+                            28.0,
+                            "Зеркалить Offset 2 (-X, Y, -Z)",
+                            COL_BTN,
+                        )
+                    {
+                        prof.offset2 = [-prof.offset1[0], prof.offset1[1], -prof.offset1[2]];
+                        ldirty = true;
+                    }
+                    let rst_x = if prof.dual_lamp {
+                        content_x + 254.0
+                    } else {
+                        content_x
+                    };
+                    if ui.button(rst_x, y, 236.0, 28.0, "Сбросить параметры света", COL_BTN) {
+                        let def = StreetLampProfile::default();
+                        prof.color_temp_k = def.color_temp_k;
+                        prof.intensity = def.intensity;
+                        prof.radius = def.radius;
+                        prof.cone_angle_deg = def.cone_angle_deg;
+                        prof.cone_softness = def.cone_softness;
+                        prof.bulb_glow_enabled = def.bulb_glow_enabled;
+                        prof.bulb_glow_intensity = def.bulb_glow_intensity;
+                        prof.bulb_glow_radius = def.bulb_glow_radius;
+                        prof.bulb_glow_offset = def.bulb_glow_offset;
+                        ldirty = true;
+                    }
+                }
+            }
+
+            if ldirty {
+                set_street_lamps_config(lcfg);
+            }
+        }
         _ => {
-            // TAB 4: Diagnostics, V60 Static FFP Telemetry & INI
+            // TAB 5: Diagnostics, V60 Static FFP Telemetry & INI
             let perf = live_perf_snapshot();
             let api = remix_api_live_stats();
             let (lf_hdr, lf_light) = engine_lights_fault_counts();
@@ -1362,15 +2489,18 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
             );
             line(
                 &format!(
-                    "Reject: sky={} dyn={} skin={} decl={} blend={} noWorld={} spec={} excl={}",
+                    "Reject: cool={} sky={} mut={} dyn={} unv={} decl={} off={} blend={} noWorld={} spec={} nonIdx={}",
+                    sffp.rej_cooldown,
                     sffp.rej_sky,
+                    sffp.rej_mutated,
                     sffp.rej_dynamic,
-                    sffp.rej_skinned,
+                    sffp.rej_unverified,
                     sffp.rej_decl,
+                    sffp.rej_offset,
                     sffp.rej_blend,
                     sffp.rej_no_world,
                     sffp.rej_special,
-                    sffp.rej_excluded
+                    sffp.rej_non_indexed
                 ),
                 COL_DIM,
                 &mut y,
@@ -1390,14 +2520,42 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
             line(&top_s, COL_TEXT, &mut y);
             y += 6.0;
 
-            line("Remix API свет, Query Throttle, VRG, Facade, VRAM", COL_ACCENT, &mut y);
+            line("Remix API свет, Небо, Query Throttle, VRG, Facade, VRAM", COL_ACCENT, &mut y);
+            let sun_st = sun_bridge_live_status();
+            let sky_label = if sun_st.sky_mode < 0 {
+                "Wait"
+            } else if sun_st.sky_mode == 0 {
+                "Original"
+            } else {
+                "Numos"
+            };
             line(
                 &format!(
-                    "API: {}  raw={}  pt={}  spot={}  cached={}  rear360={}  faults={}/{}",
+                    "Sky: {} (mode={})  sync={}  src={}  elev={:+.1}°  rot={:.0}°  upd={} (numos={})",
+                    sky_label,
+                    sun_st.sky_mode,
+                    if sun_st.sync_active { "ON" } else { "OFF" },
+                    sun_st.source.label(),
+                    if sun_st.numos_active {
+                        sun_st.numos_elevation_deg
+                    } else {
+                        sun_st.elevation_deg
+                    },
+                    sun_st.rotation_deg,
+                    sun_st.updates,
+                    sun_st.numos_updates
+                ),
+                if sun_st.sync_active { COL_OK } else { COL_WARN },
+                &mut y,
+            );
+            line(
+                &format!(
+                    "API: {}  raw={}  pt={}  spot={}  roadFilt={}  cached={}  rear360={}  faults={}/{}",
                     if api.connected { "CONN" } else { "OFF" },
                     api.engine_raw,
                     api.active_point,
                     api.active_spot,
+                    last_filtered_road_fill_count(),
                     api.cached_handles,
                     api.rear_lights,
                     lf_hdr,
@@ -1443,50 +2601,67 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
             );
             line(
                 &format!(
-                    "Plugin VRAM: {:.1} MiB  (facade {:.1}M, paint {:.1}M, atlas {:.1}M, IB {:.1}M, VB {:.1}M, retireQ={})",
+                    "VRAM: {:.1}M (fac {:.1}M, pnt {:.1}M, atl {:.1}M, IB/VB {:.1}M, retQ={}, pinBuf={}({:.1}M))",
                     vram.total_mib(),
                     vram.facade_bytes as f64 / (1024.0 * 1024.0),
                     vram.paint_bytes as f64 / (1024.0 * 1024.0),
                     vram.atlas_bytes as f64 / (1024.0 * 1024.0),
-                    vram.ib_bytes as f64 / (1024.0 * 1024.0),
-                    vram.vb_bytes as f64 / (1024.0 * 1024.0),
-                    vram.deferred_pending
+                    (vram.ib_bytes + vram.vb_bytes) as f64 / (1024.0 * 1024.0),
+                    vram.deferred_pending,
+                    vram.pinned_game_buffers,
+                    vram.pinned_game_bytes as f64 / (1024.0 * 1024.0)
                 ),
                 COL_DIM,
                 &mut y,
             );
-            y += 14.0;
+            y += 12.0;
 
-            let bw = (content_w - 24.0) / 4.0;
-            if ui.button(content_x, y, bw, 32.0, "Сохранить в INI", COL_TAB_ACT) {
+            let bw_row1 = (content_w - 16.0) / 3.0;
+            if ui.button(content_x, y, bw_row1, 30.0, "Сохранить INI", COL_TAB_ACT) {
                 st.status_msg = save_current_to_ini();
             }
-            if ui.button(content_x + bw + 8.0, y, bw, 32.0, "Перезагрузить INI", COL_BTN) {
+            if ui.button(content_x + bw_row1 + 8.0, y, bw_row1, 30.0, "Загрузить INI", COL_BTN) {
                 reload_all_ini_settings();
                 st.status_msg = String::from("Перезагружен prototype_rtx.ini");
             }
             if ui.button(
-                content_x + 2.0 * (bw + 8.0),
+                content_x + 2.0 * (bw_row1 + 8.0),
                 y,
-                bw,
-                32.0,
-                "Дамп Sky/Z0 (1к)",
-                COL_BTN,
-            ) {
-                request_static_ffp_sky_dump();
-                st.status_msg =
-                    String::from("Запланирован дамп 1 кадра Sky/ZWrite0 в prototype_rtx.log");
-            }
-            if ui.button(
-                content_x + 3.0 * (bw + 8.0),
-                y,
-                bw,
-                32.0,
+                bw_row1,
+                30.0,
                 "Сброс настроек",
                 COL_DANGER,
             ) {
                 apply_settings_bundle(&IniSettingsBundle::default());
                 st.status_msg = String::from("Сброшено к настройкам V60 (нажмите Сохранить)");
+            }
+            y += 36.0;
+
+            let bw_row2 = (content_w - 8.0) / 2.0;
+            if ui.button(
+                content_x,
+                y,
+                bw_row2,
+                30.0,
+                "Dump Nearest Lights (F11)",
+                COL_TAB_ACT,
+            ) {
+                let _ = request_engine_lights_dump();
+                st.status_msg = String::from(
+                    "[LIGHT-DUMP] Запланирован срез топ-15 ближайших ламп в prototype_rtx.log",
+                );
+            }
+            if ui.button(
+                content_x + bw_row2 + 8.0,
+                y,
+                bw_row2,
+                30.0,
+                "Дамп Sky/ZWrite0 (1 кадр)",
+                COL_BTN,
+            ) {
+                request_static_ffp_sky_dump();
+                st.status_msg =
+                    String::from("Запланирован дамп 1 кадра Sky/ZWrite0 в prototype_rtx.log");
             }
         }
     }

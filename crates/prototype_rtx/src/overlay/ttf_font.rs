@@ -69,7 +69,7 @@ pub fn overlay_font_charset() -> Vec<char> {
         }
     }
     chars.push('\u{0451}'); // ё
-    for ch in ['°', '×', '–', '—', '•', '→', '↔', '№'] {
+    for ch in ['°', '×', '–', '—', '•', '→', '↔', '№', '«', '»'] {
         chars.push(ch);
     }
     chars

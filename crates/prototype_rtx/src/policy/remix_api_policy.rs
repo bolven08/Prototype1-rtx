@@ -37,6 +37,10 @@ pub struct RemixApiConfig {
     pub lights_suppress_native_point_pass: bool,
     pub lights_split_vehicle_headlights: bool,
     pub lights_vehicle_headlight_half_spacing: f32,
+    // Surgical filter for Prototype's static floating road-center ambient fill Point spheres
+    pub lights_filter_road_fill: bool,
+    pub lights_road_fill_min_range: f32,
+    pub lights_road_fill_max_saturation: f32,
     // Lightweight per-type overrides
     pub point_light_radius_scale: f32,
     pub spot_light_radius_scale: f32,
@@ -80,6 +84,9 @@ impl Default for RemixApiConfig {
             lights_suppress_native_point_pass: true,
             lights_split_vehicle_headlights: true,
             lights_vehicle_headlight_half_spacing: 0.72,
+            lights_filter_road_fill: true,
+            lights_road_fill_min_range: 25.0,
+            lights_road_fill_max_saturation: 0.60,
             point_light_radius_scale: 1.0,
             spot_light_radius_scale: 1.0,
             point_light_color_scale: [1.0, 1.0, 1.0],
@@ -117,6 +124,10 @@ impl RemixApiConfig {
         self.lights_min_radius = sanitize_f32(self.lights_min_radius, 0.08, 0.01, 2.0);
         self.lights_vehicle_headlight_half_spacing =
             sanitize_f32(self.lights_vehicle_headlight_half_spacing, 0.72, 0.15, 2.5);
+        self.lights_road_fill_min_range =
+            sanitize_f32(self.lights_road_fill_min_range, 25.0, 4.0, 80.0);
+        self.lights_road_fill_max_saturation =
+            sanitize_f32(self.lights_road_fill_max_saturation, 0.60, 0.02, 0.90);
         self.point_light_radius_scale =
             sanitize_f32(self.point_light_radius_scale, 1.0, 0.05, 10.0);
         self.spot_light_radius_scale = sanitize_f32(self.spot_light_radius_scale, 1.0, 0.05, 10.0);
@@ -285,6 +296,20 @@ pub fn parse_remix_api_ini(ini_text: &str) -> RemixApiConfig {
         } else if key.eq_ignore_ascii_case("ApiLightsVehicleHeadlightHalfSpacing") {
             if let Ok(x) = val.parse::<f32>() {
                 cfg.lights_vehicle_headlight_half_spacing = x;
+            }
+        } else if key.eq_ignore_ascii_case("ApiLightsFilterRoadFill")
+            || key.eq_ignore_ascii_case("ApiLightsFilterRoadFillPoints")
+        {
+            cfg.lights_filter_road_fill = parse_bool(val, cfg.lights_filter_road_fill);
+        } else if key.eq_ignore_ascii_case("ApiLightsRoadFillMinRange") {
+            if let Ok(x) = val.parse::<f32>() {
+                cfg.lights_road_fill_min_range = x;
+            }
+        } else if key.eq_ignore_ascii_case("ApiLightsRoadFillMaxSaturation")
+            || key.eq_ignore_ascii_case("ApiLightsRoadFillMaxSat")
+        {
+            if let Ok(x) = val.parse::<f32>() {
+                cfg.lights_road_fill_max_saturation = x;
             }
         } else if key.eq_ignore_ascii_case("ApiPointLightRadiusScale") {
             if let Ok(x) = val.parse::<f32>() {

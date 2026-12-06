@@ -27,7 +27,7 @@ use crate::bridge::vertex_range_guard::{
     initialize_vertex_range_guard, invalidate_vertex_range_shadow_state, reset_vertex_range_guard,
     shutdown_vertex_range_guard, vertex_range_guard_frame, VertexRangeGuard,
 };
-use crate::engine::identity::{is_verified_engine, resolve_engine_layout};
+use crate::engine::identity::{is_verified_engine, resolve_engine_identity};
 use crate::engine::main_camera::{
     current_main_renderer_camera, install_main_renderer_camera, invalidate_main_renderer_camera,
     report_main_renderer_camera,
@@ -127,6 +127,8 @@ static ORIG_DRAW_INDEXED_UP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_m
 static ORIG_RESET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HOOKED_DEVICE_VTABLE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 static IN_VIEW_SETUP: AtomicBool = AtomicBool::new(false);
 static PUBLISHED_VIS_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -593,7 +595,7 @@ pub fn install_engine_camera_hook(h_engine: HMODULE) -> bool {
     if h_engine.is_null() {
         return false;
     }
-    if resolve_engine_layout(h_engine).is_some() {
+    if resolve_engine_identity(h_engine).main_view.is_some() {
         let installed = install_main_renderer_camera(h_engine);
         log_msg!(
             "[V51-MAIN-VIEW] engine main-view hook installed={}\n",
@@ -853,6 +855,7 @@ struct CameraDrawScope {
     world_applied: bool,
     non_scene_camera: bool,
     world_pos: Option<[f32; 3]>,
+    world_matrix: Option<D3DMATRIX>,
 }
 
 impl CameraDrawScope {
@@ -1047,6 +1050,7 @@ impl CameraDrawScope {
                 world_applied: false,
                 non_scene_camera,
                 world_pos: None,
+                world_matrix: None,
             };
         }
         if !transforms.save() {
@@ -1056,6 +1060,7 @@ impl CameraDrawScope {
                 world_applied: false,
                 non_scene_camera,
                 world_pos: None,
+                world_matrix: None,
             };
         }
         let skip_identical = render_optimizations_enabled();
@@ -1069,6 +1074,7 @@ impl CameraDrawScope {
                 world_applied: false,
                 non_scene_camera,
                 world_pos: None,
+                world_matrix: None,
             };
         }
         let camera_valid = matrix::is_matrix_safe(&camera.view)
@@ -1084,6 +1090,7 @@ impl CameraDrawScope {
                 world_applied: false,
                 non_scene_camera,
                 world_pos: None,
+                world_matrix: None,
             };
         }
         let world_pos = world_pos_if_placed(&matrices.world.m);
@@ -1106,6 +1113,11 @@ impl CameraDrawScope {
             world_applied,
             non_scene_camera,
             world_pos,
+            world_matrix: if world_applied {
+                Some(matrices.world)
+            } else {
+                None
+            },
         }
     }
 }
@@ -1194,6 +1206,17 @@ unsafe extern "system" fn hooked_draw_indexed_primitive(
             performance.mark(DrawPhase::Submit);
             return;
         }
+        if camera.world_applied && !camera.non_scene_camera {
+            if let Some(ref world_m) = camera.world_matrix {
+                crate::street_lamps::observe_world_draw(
+                    dev,
+                    world_m,
+                    vertices,
+                    count,
+                    material.albedo_texture(),
+                );
+            }
+        }
         let (vr_guard, plan) = VertexRangeGuard::prepare_indexed(
             dev,
             camera.world_applied,
@@ -1212,6 +1235,24 @@ unsafe extern "system" fn hooked_draw_indexed_primitive(
             performance.mark(DrawPhase::Submit);
             return;
         }
+        let vr_overrode = vr_guard.has_temporary_override();
+        let plan_changed = plan.prim_type != prim_type
+            || plan.base_vertex != base
+            || plan.min_vertex != min
+            || plan.num_vertices != vertices
+            || plan.start_index != start
+            || plan.prim_count != count;
+        // Evaluate & apply StaticFfpBypass AFTER VertexRangeGuard finalized `plan`, so strict
+        // `offset + elem_size <= stride`, `BaseVertexIndex + MinVertexIndex + NumVertices`,
+        // permanent Lock-mutation exclusion, and global-IB checks always inspect the final plan
+        // and never overlap `vr_guard`'s saved VertexDeclaration or admit `slicePass` draws.
+        material.finalize_static_ffp_bypass(
+            &plan,
+            vr_overrode,
+            plan_changed,
+            vr_guard.is_exact_verified(),
+            vr_guard.used_slice_fallback(),
+        );
         result = orig(
             dev,
             plan.prim_type,
@@ -1225,7 +1266,18 @@ unsafe extern "system" fn hooked_draw_indexed_primitive(
         record_submitted_draw(plan.prim_count);
         performance.mark(DrawPhase::Submit);
         if succeeded(result) {
-            material.record_query_draw(&info);
+            if !vr_overrode {
+                let guarded_info = DrawCallInfo::buffered(
+                    plan.prim_type,
+                    true,
+                    plan.base_vertex,
+                    plan.min_vertex,
+                    plan.num_vertices,
+                    plan.start_index,
+                    plan.prim_count,
+                );
+                material.record_query_draw(&guarded_info);
+            }
             if material.begin_particle_residual() {
                 let (res_guard, res_plan) = VertexRangeGuard::prepare_indexed(
                     dev,
@@ -1239,6 +1291,7 @@ unsafe extern "system" fn hooked_draw_indexed_primitive(
                     start,
                     count,
                 );
+                let res_overrode = res_guard.has_temporary_override();
                 if !res_plan.skip
                     && succeeded(orig(
                         dev,
@@ -1252,7 +1305,18 @@ unsafe extern "system" fn hooked_draw_indexed_primitive(
                 {
                     drop(res_guard);
                     record_submitted_draw(res_plan.prim_count);
-                    material.record_query_draw(&info);
+                    if !res_overrode {
+                        let guarded_res_info = DrawCallInfo::buffered(
+                            res_plan.prim_type,
+                            true,
+                            res_plan.base_vertex,
+                            res_plan.min_vertex,
+                            res_plan.num_vertices,
+                            res_plan.start_index,
+                            res_plan.prim_count,
+                        );
+                        material.record_query_draw(&guarded_res_info);
+                    }
                 } else {
                     drop(res_guard);
                 }
@@ -1357,12 +1421,20 @@ unsafe extern "system" fn hooked_draw_primitive(
             performance.mark(DrawPhase::Submit);
             return;
         }
+        let vr_overrode = vr_guard.has_temporary_override();
+        if vr_overrode || safe_count != count || !vr_guard.is_exact_verified() {
+            material.revert_static_ffp_bypass();
+        }
         result = orig(dev, prim_type, start, safe_count);
         drop(vr_guard);
         record_submitted_draw(safe_count);
         performance.mark(DrawPhase::Submit);
         if succeeded(result) {
-            material.record_query_draw(&info);
+            if !vr_overrode {
+                let guarded_info =
+                    DrawCallInfo::buffered(prim_type, false, 0, 0, 0, start, safe_count);
+                material.record_query_draw(&guarded_info);
+            }
             if material.begin_particle_residual() {
                 let (res_guard, res_count) = VertexRangeGuard::prepare_non_indexed(
                     dev,
@@ -1373,10 +1445,15 @@ unsafe extern "system" fn hooked_draw_primitive(
                     start,
                     count,
                 );
+                let res_overrode = res_guard.has_temporary_override();
                 if res_count > 0 && succeeded(orig(dev, prim_type, start, res_count)) {
                     drop(res_guard);
                     record_submitted_draw(res_count);
-                    material.record_query_draw(&info);
+                    if !res_overrode {
+                        let guarded_res_info =
+                            DrawCallInfo::buffered(prim_type, false, 0, 0, 0, start, res_count);
+                        material.record_query_draw(&guarded_res_info);
+                    }
                 } else {
                     drop(res_guard);
                 }
@@ -1614,6 +1691,7 @@ unsafe extern "system" fn hooked_reset(
     invalidate_shadow_render_targets();
     crate::overlay::imgui_menu::invalidate_overlay_device_objects();
     reset_api_lights();
+    crate::street_lamps::reset_street_lamps();
     reset_api_atmosphere();
     reset_api_camera();
     set_world_camera_active(false);
@@ -1622,6 +1700,10 @@ unsafe extern "system" fn hooked_reset(
     reset_texture_bridge();
     reset_vertex_range_guard();
     crate::bridge::vram_guard::flush_all_deferred_releases();
+    crate::bridge::vram_guard::reset_heavy_texture_budget();
+    crate::bridge::vram_guard::trigger_transition_cooldown(
+        crate::policy::static_ffp_policy::STATIC_FFP_COOLDOWN_FRAMES,
+    );
     clear_pretransformed_cache();
     CAMERA_RECOVERY_CACHE.with(|c| c.borrow_mut().clear());
     reset_render_performance();
@@ -1681,6 +1763,8 @@ pub fn on_frame_begin(dev: *mut IDirect3DDevice9) {
             set_world_camera_active(false);
         }
     }
+    // Tick transition cooldown BEFORE update_api_camera so any new camera_cut re-arms 5 full frames.
+    crate::bridge::vram_guard::tick_transition_cooldown(in_world);
     record_frame_tick();
     // Run V58 Remix API camera/cut, atmosphere, and engine light sync BEFORE clearing the
     // main renderer camera for the next frame.
@@ -1688,6 +1772,7 @@ pub fn on_frame_begin(dev: *mut IDirect3DDevice9) {
         update_api_camera(world_draws_last_frame, camera_ready());
         update_api_atmosphere(in_world);
         update_api_lights(in_world);
+        crate::street_lamps::update_street_lamps(in_world);
     }))
     .is_err()
     {
@@ -1766,6 +1851,48 @@ pub fn on_frame_begin(dev: *mut IDirect3DDevice9) {
     render_performance_frame(texture_bridge_capture_active());
 }
 
+pub unsafe fn refresh_active_device_target(dev: *mut IDirect3DDevice9) {
+    if !dev.is_null() {
+        refresh_target(dev);
+    }
+}
+
+pub unsafe fn rebind_device_hooks_if_needed(dev: *mut IDirect3DDevice9) -> bool {
+    if dev.is_null() {
+        return false;
+    }
+    let vtbl_addr = com_vtable(dev.cast()) as usize;
+    if HOOKS_INSTALLED.load(Ordering::Acquire) {
+        if HOOKED_DEVICE_VTABLE.load(Ordering::Acquire) == vtbl_addr {
+            refresh_target(dev);
+            return true;
+        }
+        // Upgrading from an outer COM wrapper vtable to the real `d3d9.dll` device vtable:
+        // remove ONLY the previous 5 device vtable hooks (keeping engine & CreateDevice hooks intact).
+        let old_hooks: Vec<usize> = {
+            let mut st = STATE.write();
+            std::mem::take(&mut st.device_hooks)
+        };
+        for addr in old_hooks {
+            let p = addr as *mut c_void;
+            MH_DisableHook(p);
+            MH_RemoveHook(p);
+        }
+        ORIG_RESET.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_DRAW_PRIM.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_DRAW_INDEXED.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_DRAW_PRIM_UP.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_DRAW_INDEXED_UP.store(std::ptr::null_mut(), Ordering::Release);
+        HOOKED_DEVICE_VTABLE.store(0, Ordering::Release);
+        HOOKS_INSTALLED.store(false, Ordering::Release);
+        log_msg!(
+            "[PROTO-RTX] Rebinding device hooks to new vtable {:p}\n",
+            vtbl_addr as *const c_void
+        );
+    }
+    install_hooks(dev)
+}
+
 pub unsafe fn install_hooks(dev: *mut IDirect3DDevice9) -> bool {
     if HOOKS_INSTALLED.load(Ordering::Acquire) {
         return true;
@@ -1781,8 +1908,17 @@ pub unsafe fn install_hooks(dev: *mut IDirect3DDevice9) -> bool {
     }
     refresh_target(dev);
     initialize_texture_bridge();
+    crate::bridge::vram_guard::trigger_transition_cooldown(
+        crate::policy::static_ffp_policy::STATIC_FFP_COOLDOWN_FRAMES,
+    );
 
     let table = com_vtable(dev.cast());
+    log_msg!(
+        "[PROTO-RTX] Installing device hooks on vtable={:p} Reset={} DIP={}\n",
+        table,
+        crate::policy::d3d9_hook_policy::describe_code_addr(*table.add(16)),
+        crate::policy::d3d9_hook_policy::describe_code_addr(*table.add(82))
+    );
     let specs: [(usize, *mut c_void, &AtomicPtr<c_void>); 5] = [
         (16, hooked_reset as *mut c_void, &ORIG_RESET),
         (81, hooked_draw_primitive as *mut c_void, &ORIG_DRAW_PRIM),
@@ -1808,7 +1944,12 @@ pub unsafe fn install_hooks(dev: *mut IDirect3DDevice9) -> bool {
         let mut orig: *mut c_void = std::ptr::null_mut();
         let hr = MH_CreateHook(address, detour, &mut orig);
         if hr != MH_OK {
-            log_msg!("[V24] CreateHook index={} failed={}\n", index, hr);
+            log_msg!(
+                "[V24] CreateHook index={} addr={} failed={}\n",
+                index,
+                crate::policy::d3d9_hook_policy::describe_code_addr(address),
+                hr
+            );
             for addr in created {
                 MH_RemoveHook(addr);
             }
@@ -1832,6 +1973,7 @@ pub unsafe fn install_hooks(dev: *mut IDirect3DDevice9) -> bool {
         return false;
     }
     STATE.write().device_hooks = created.into_iter().map(|p| p as usize).collect();
+    HOOKED_DEVICE_VTABLE.store(table as usize, Ordering::Release);
     HOOKS_INSTALLED.store(true, Ordering::Release);
     initialize_particle_probe(dev);
     let query_observation = initialize_submission_diagnostics(dev);
@@ -1848,6 +1990,7 @@ pub unsafe fn uninstall_hooks() {
     crate::overlay::imgui_menu::shutdown_overlay();
     MH_DisableHook(MH_ALL_HOOKS);
     reset_api_lights();
+    crate::street_lamps::reset_street_lamps();
     reset_api_atmosphere();
     reset_api_camera();
     set_world_camera_active(false);
@@ -1859,5 +2002,6 @@ pub unsafe fn uninstall_hooks() {
     shutdown_submission_diagnostics();
     MH_RemoveHook(MH_ALL_HOOKS);
     STATE.write().device_hooks.clear();
+    HOOKED_DEVICE_VTABLE.store(0, Ordering::Release);
     HOOKS_INSTALLED.store(false, Ordering::Release);
 }

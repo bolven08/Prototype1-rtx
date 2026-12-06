@@ -62,15 +62,17 @@ use prototype_rtx::policy::vertex_range_policy::{
     strip_color0_from_declaration, BoundStreamInfo, CheckedDeclElement, VertexRangeCheck,
 };
 use prototype_rtx::engine::identity::{
-    ENGINE_LAYOUT_18E4, ENGINE_LAYOUT_D331, REMIX_BRIDGE_V1_SHA256, REMIX_BRIDGE_V2_0_0_SHA256,
+    ENGINE_LAYOUT_18E4, ENGINE_LAYOUT_D331, REMIX_BRIDGE_GTA4_1_8_0_SHA256,
+    REMIX_BRIDGE_GTA4_1_8_0_SIZE, REMIX_BRIDGE_V1_SHA256, REMIX_BRIDGE_V2_0_0_SHA256,
     REMIX_BRIDGE_V2_0_0_SIZE, RemixBridgeIdentity,
 };
 use prototype_rtx::ffi::remix_api::{
-    RemixApiCameraInfo, RemixApiCameraInfoFrameEventsEXT, RemixApiCameraInfoParameterizedEXT,
-    RemixApiCapabilities, RemixApiColorGradeEXT, RemixApiExtensions, RemixApiInitializeLibraryInfo,
-    RemixApiInterface, RemixApiLightInfo, RemixApiLightInfoDistantEXT, RemixApiLightInfoSphereEXT,
+    format_config_value_for_runtime, RemixApiCameraInfo, RemixApiCameraInfoFrameEventsEXT,
+    RemixApiCameraInfoParameterizedEXT, RemixApiCapabilities, RemixApiColorGradeEXT,
+    RemixApiExtensions, RemixApiInitializeLibraryInfo, RemixApiInterface, RemixApiInterfaceRaw,
+    RemixApiLightInfo, RemixApiLightInfoDistantEXT, RemixApiLightInfoSphereEXT,
     RemixApiMemoryPressureInfo, RemixApiRetainedInstanceUpdate, REMIXAPI_COLOR_GRADE_VERSION,
-    REMIXAPI_STRUCT_TYPE_COLOR_GRADE_EXT, REMIXAPI_VERSION_1_0_0,
+    REMIXAPI_INTERFACE_RAW_SLOTS, REMIXAPI_STRUCT_TYPE_COLOR_GRADE_EXT, REMIXAPI_VERSION_1_0_0,
     REMIXAPI_VERSION_LEGACY_0_1000_0,
 };
 use prototype_rtx::policy::api_lights_policy::{
@@ -2167,8 +2169,139 @@ fn remix_plus_v2_api_1_0_0_abi_and_identity() {
     assert!(std::mem::size_of::<RemixApiMemoryPressureInfo>() >= 40);
     assert_eq!(REMIX_BRIDGE_V2_0_0_SHA256.len(), 64);
     assert_eq!(REMIX_BRIDGE_V1_SHA256.len(), 64);
+    assert_eq!(REMIX_BRIDGE_GTA4_1_8_0_SHA256.len(), 64);
     assert_ne!(REMIX_BRIDGE_V2_0_0_SHA256, REMIX_BRIDGE_V1_SHA256);
+    assert_ne!(REMIX_BRIDGE_V2_0_0_SHA256, REMIX_BRIDGE_GTA4_1_8_0_SHA256);
+    assert_ne!(REMIX_BRIDGE_V1_SHA256, REMIX_BRIDGE_GTA4_1_8_0_SHA256);
     assert_eq!(REMIX_BRIDGE_V2_0_0_SIZE, 1_013_248);
+    assert_eq!(REMIX_BRIDGE_GTA4_1_8_0_SIZE, 977_920);
+    assert_eq!(
+        std::mem::size_of::<RemixApiInterfaceRaw>(),
+        REMIXAPI_INTERFACE_RAW_SLOTS * std::mem::size_of::<usize>()
+    );
+    assert!(REMIXAPI_INTERFACE_RAW_SLOTS >= 46);
+}
+
+#[test]
+fn gta4_fork_dual_runtime_abi_and_config_layer_prefix() {
+    // 1. `format_config_value_for_runtime` must leave RemixPlus 2.0+ values untouched and add
+    // `"user "` ONLY on GTA IV 1.8.0 (xoxor4d fork) without double-prefixing.
+    assert_eq!(format_config_value_for_runtime("2", false).as_ref(), "2");
+    assert_eq!(
+        format_config_value_for_runtime("-0.1, -0.8, 0.6", false).as_ref(),
+        "-0.1, -0.8, 0.6"
+    );
+    assert_eq!(format_config_value_for_runtime("2", true).as_ref(), "user 2");
+    assert_eq!(
+        format_config_value_for_runtime("True", true).as_ref(),
+        "user True"
+    );
+    assert_eq!(
+        format_config_value_for_runtime("user 2", true).as_ref(),
+        "user 2"
+    );
+    assert_eq!(
+        format_config_value_for_runtime("derived 2", true).as_ref(),
+        "derived 2"
+    );
+
+    // 2. `RemixApiInterfaceRaw` absorbs 46-slot GTA IV `InitializeLibrary` writes cleanly without
+    // stack overflow and detects slots 41..45.
+    unsafe extern "system" fn dummy_cfg(
+        _: *const std::ffi::c_char,
+        _: *const std::ffi::c_char,
+    ) -> i32 {
+        0
+    }
+    unsafe extern "system" fn dummy_cam(_: *const RemixApiCameraInfo) -> i32 {
+        0
+    }
+    unsafe extern "system" fn dummy_update(
+        _: prototype_rtx::ffi::remix_api::RemixApiLightHandle,
+        _: *const RemixApiLightInfo,
+    ) -> i32 {
+        0
+    }
+
+    let mut raw_rp2 = RemixApiInterfaceRaw::default();
+    raw_rp2.slots[12] = dummy_cfg as *mut std::ffi::c_void;
+    assert!(!raw_rp2.has_gta4_retained_slots());
+    let api_rp2 = raw_rp2.to_interface();
+    assert!(api_rp2.set_config_variable.is_some());
+    assert!(api_rp2.setup_camera.is_none());
+
+    let mut raw_gta4 = RemixApiInterfaceRaw::default();
+    raw_gta4.slots[6] = dummy_cam as *mut std::ffi::c_void;
+    raw_gta4.slots[12] = dummy_cfg as *mut std::ffi::c_void;
+    raw_gta4.slots[34] = dummy_update as *mut std::ffi::c_void;
+    for slot in 41..46 {
+        raw_gta4.slots[slot] = (0x1006_0000usize + slot * 0x10) as *mut std::ffi::c_void;
+    }
+    assert!(raw_gta4.has_gta4_retained_slots());
+    let api_gta4 = raw_gta4.to_interface();
+    assert!(api_gta4.setup_camera.is_some());
+    assert!(api_gta4.set_config_variable.is_some());
+    assert!(api_gta4.update_light_definition.is_some());
+
+    // 3. Capabilities matrix across RemixPlus v2, RemixPlus v1, VerifiedGta4Fork, and ExportFallback.
+    let caps_v2 = RemixApiCapabilities::from_probed_with_raw_slots(
+        &api_rp2,
+        &RemixApiExtensions::default(),
+        RemixBridgeIdentity::VerifiedV2,
+        REMIXAPI_VERSION_1_0_0,
+        false,
+    );
+    assert!(!caps_v2.is_gta4_fork);
+    assert!(!caps_v2.needs_user_layer_prefix);
+    assert!(!caps_v2.setup_camera);
+
+    let caps_v1 = RemixApiCapabilities::from_probed_with_raw_slots(
+        &api_rp2,
+        &RemixApiExtensions::default(),
+        RemixBridgeIdentity::VerifiedV1,
+        REMIXAPI_VERSION_LEGACY_0_1000_0,
+        false,
+    );
+    assert!(!caps_v1.is_gta4_fork);
+    assert!(!caps_v1.needs_user_layer_prefix);
+
+    let caps_gta4 = RemixApiCapabilities::from_probed_with_raw_slots(
+        &api_gta4,
+        &RemixApiExtensions::default(),
+        RemixBridgeIdentity::VerifiedGta4Fork,
+        REMIXAPI_VERSION_LEGACY_0_1000_0,
+        true,
+    );
+    assert!(caps_gta4.connected);
+    assert!(caps_gta4.is_gta4_fork);
+    assert!(caps_gta4.needs_user_layer_prefix);
+    assert!(!caps_gta4.setup_camera);
+    assert!(!caps_gta4.camera_cut_ext);
+    assert!(!caps_gta4.update_light_definition_real);
+
+    // Future GTA IV / xoxor4d fork build with a different SHA-256 (ExportFallback + 0.1000.0 + 46 slots).
+    let caps_gta4_heuristic = RemixApiCapabilities::from_probed_with_raw_slots(
+        &api_gta4,
+        &RemixApiExtensions::default(),
+        RemixBridgeIdentity::ExportFallback,
+        REMIXAPI_VERSION_LEGACY_0_1000_0,
+        true,
+    );
+    assert!(caps_gta4_heuristic.is_gta4_fork);
+    assert!(caps_gta4_heuristic.needs_user_layer_prefix);
+    assert!(!caps_gta4_heuristic.setup_camera);
+    assert!(!caps_gta4_heuristic.update_light_definition_real);
+
+    // Future RemixPlus v2.x build with a different SHA-256 (ExportFallback + 1.0.0 + 41 slots).
+    let caps_rp2_future = RemixApiCapabilities::from_probed_with_raw_slots(
+        &api_rp2,
+        &RemixApiExtensions::default(),
+        RemixBridgeIdentity::ExportFallback,
+        REMIXAPI_VERSION_1_0_0,
+        false,
+    );
+    assert!(!caps_rp2_future.is_gta4_fork);
+    assert!(!caps_rp2_future.needs_user_layer_prefix);
 }
 
 #[test]
@@ -2606,6 +2739,7 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
     cfg.rear_lights_radius = 50.0;
     cfg.lights_split_vehicle_headlights = true;
     cfg.lights_vehicle_headlight_half_spacing = 0.75;
+    cfg.lights_filter_road_fill = false;
 
     let cam_eye = [0.0, 2.0, 0.0];
     let cam_fwd = [0.0, 0.0, 1.0];
@@ -2613,6 +2747,7 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
     let mk_point = |id: u64, pos: [f32; 3], intensity: f32, range: f32| RawEngineLight {
         source_id: id,
         name_hash: id as u32,
+        tuid: 0,
         light_type: EngineLightType::Point,
         position: pos,
         direction: [0.0, -1.0, 0.0],
@@ -2627,11 +2762,17 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
         outer_cone_delta_rad: 0.0,
         softness: 0.0,
         is_dynamic: false,
+        is_shadow_caster: false,
+        flag_190: 1,
+        light_group: 0,
+        flag_216: 0,
+        has_user_data: false,
     };
 
     let vehicle_headlight = RawEngineLight {
         source_id: 100,
         name_hash: 100,
+        tuid: 0,
         light_type: EngineLightType::Spot,
         position: [0.0, 1.0, 12.0],
         direction: [0.0, -0.05, 1.0],
@@ -2646,12 +2787,18 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
         outer_cone_delta_rad: 0.2, // half_outer = 0.5 rad (~28.6 deg)
         softness: 0.4,
         is_dynamic: true,
+        is_shadow_caster: false,
+        flag_190: 0,
+        light_group: 0,
+        flag_216: 0,
+        has_user_data: false,
     };
 
     // Vertical downward streetlight spot must NOT split as vehicle headlight.
     let vertical_spot = RawEngineLight {
         source_id: 200,
         name_hash: 200,
+        tuid: 0x1122_3344_5566_7788,
         light_type: EngineLightType::Spot,
         position: [4.0, 8.0, 15.0],
         direction: [0.0, -1.0, 0.0],
@@ -2666,6 +2813,11 @@ fn v58_engine_lights_conversion_budgeting_and_handle_cache() {
         outer_cone_delta_rad: 0.2,
         softness: 0.3,
         is_dynamic: false,
+        is_shadow_caster: false,
+        flag_190: 1,
+        light_group: 0xFFFF_FFFF,
+        flag_216: 1,
+        has_user_data: false,
     };
     assert!(is_splittable_vehicle_beam(&vehicle_headlight, &[0.0, -0.05, 1.0], Some([1.0, 0.0, 0.0]), 30.0).is_some());
     assert!(is_splittable_vehicle_beam(&vertical_spot, &[0.0, -1.0, 0.0], Some([1.0, 0.0, 0.0]), 20.0).is_none());
@@ -2845,11 +2997,38 @@ fn v59_lights_safe_vector_validation_and_parsing() {
     write_u32(&mut raw, 0x18C, 3); // Point
 
     // Valid point light with missing name_ptr falls back to obj_id and clamps bad diffuse_mult.
+    raw[0x160] = 0;
+    raw[0x190] = 1;
     let parsed = parse_light_core_bytes(&raw, 0x2000_0000, None, f32::NAN).unwrap();
     assert_eq!(parsed.light_type, EngineLightType::Point);
     assert_eq!(parsed.name_hash, 0xDEAD_BEEF);
+    assert_eq!(parsed.tuid, 0);
+    assert!(!parsed.is_shadow_caster);
+    assert_eq!(parsed.flag_190, 1);
+    assert_eq!(parsed.light_group, 0);
+    assert_eq!(parsed.flag_216, 0);
+    assert!(!parsed.has_user_data);
     assert!((parsed.diffuse_mult - 1.0).abs() < 1e-6);
     assert!((parsed.position[0] - 10.0).abs() < 1e-6);
+
+    // Tail metadata & 64-bit tUID decoding (`parse_light_core_bytes_with_tail`).
+    raw[0x08..0x10].copy_from_slice(&0xFF37_E9FE_C380_FEB7u64.to_le_bytes());
+    raw[0x160] = 1;
+    let parsed_tail = prototype_rtx::engine::lights::parse_light_core_bytes_with_tail(
+        &raw,
+        0x2000_0000,
+        None,
+        1.25,
+        0xFFFF_FFFF,
+        1,
+        true,
+    )
+    .unwrap();
+    assert_eq!(parsed_tail.tuid, 0xFF37_E9FE_C380_FEB7);
+    assert!(parsed_tail.is_shadow_caster);
+    assert_eq!(parsed_tail.light_group, 0xFFFF_FFFF);
+    assert_eq!(parsed_tail.flag_216, 1);
+    assert!(parsed_tail.has_user_data);
 
     // Disabled light is skipped cleanly.
     raw[0x158] = 0;
@@ -3235,6 +3414,7 @@ fn v60_static_ffp_classifier_and_ini() {
     let excluded = [0xDEAD_BEEF_1234_5678u64];
     let base_cand = StaticFfpCandidate {
         bypass_enabled: true,
+        in_cooldown: false,
         world: true,
         capturing: false,
         indexed: true,
@@ -3249,6 +3429,12 @@ fn v60_static_ffp_classifier_and_ini() {
         alpha_blend_enabled: false,
         texcoord_index: 0,
         decl: Some(info),
+        invalid_stream_layout: false,
+        prim_type: D3DPT_TRIANGLELIST,
+        base_vertex: 0,
+        any_stream_offset_nonzero: false,
+        ib_range_verified: true,
+        any_buffer_mutated: false,
         any_buffer_dynamic: false,
     };
     assert_eq!(evaluate_static_ffp_candidate(&base_cand, &excluded), StaticFfpReject::None);
@@ -3338,14 +3524,40 @@ fn v60_static_ffp_classifier_and_ini() {
     c.texcoord_index = 2; // missing float TEXCOORD2
     assert_eq!(evaluate_static_ffp_candidate(&c, &excluded), StaticFfpReject::UnsupportedDecl);
     c = base_cand;
+    c.indexed = false;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &excluded), StaticFfpReject::NonIndexed);
+    c = base_cand;
+    c.user_memory = true;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &excluded), StaticFfpReject::NonIndexed);
+    c = base_cand;
+    c.invalid_stream_layout = true;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &excluded), StaticFfpReject::UnsupportedDecl);
+    c = base_cand;
+    c.any_buffer_mutated = true;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &excluded), StaticFfpReject::MutatedBuffer);
+    c = base_cand;
     c.any_buffer_dynamic = true;
     assert_eq!(evaluate_static_ffp_candidate(&c, &excluded), StaticFfpReject::DynamicBuffer);
 
-    // Dynamic buffer heuristics
-    assert!(is_buffer_dynamic(D3DUSAGE_DYNAMIC, 0, false, 100));
-    assert!(!is_buffer_dynamic(D3DUSAGE_WRITEONLY, 10, false, 15));
-    assert!(is_buffer_dynamic(D3DUSAGE_WRITEONLY, 90, true, 100));
-    assert!(!is_buffer_dynamic(D3DUSAGE_WRITEONLY, 50, true, 100));
+    // Dynamic & permanently mutated buffer heuristics (60-frame stability window + sticky taint)
+    use prototype_rtx::policy::static_ffp_policy::{
+        should_mark_buffer_permanently_mutated, STATIC_BUFFER_MIN_STABLE_FRAMES,
+    };
+    assert_eq!(STATIC_BUFFER_MIN_STABLE_FRAMES, 60);
+    assert!(is_buffer_dynamic(D3DUSAGE_DYNAMIC, 0, false, false, 100));
+    assert!(!is_buffer_dynamic(D3DUSAGE_WRITEONLY, 10, false, false, 15));
+    assert!(is_buffer_dynamic(D3DUSAGE_WRITEONLY, 50, true, false, 100));
+    assert!(!is_buffer_dynamic(D3DUSAGE_WRITEONLY, 40, true, false, 100));
+    assert!(
+        is_buffer_dynamic(D3DUSAGE_WRITEONLY, 10, true, true, 10_000),
+        "Permanently mutated buffer must stay excluded forever regardless of frame age"
+    );
+    // Multi-chunk upload on creation frame prior to first draw is NOT permanently mutated:
+    assert!(!should_mark_buffer_permanently_mutated(false, 0, 0, 100));
+    assert!(!should_mark_buffer_permanently_mutated(false, 1, 100, 100));
+    // Re-lock AFTER first draw (even on the same frame) OR on a later frame MUST taint permanently:
+    assert!(should_mark_buffer_permanently_mutated(true, 1, 100, 100));
+    assert!(should_mark_buffer_permanently_mutated(false, 1, 100, 101));
 
     // INI default & round-trip for StaticFfpBypass + StaticFfpExcludeVs
     let def = RemixApiConfig::default();
@@ -3408,4 +3620,1857 @@ fn v60_overlay_ttf_font_and_input_policy() {
     assert!(atlas.glyphs.contains_key(&'°'));
     let nonzero_alpha = atlas.pixels_argb.iter().filter(|&&p| (p >> 24) > 0).count();
     assert!(nonzero_alpha > 2000, "TTF atlas must have rendered antialiased glyph pixels");
+}
+
+#[test]
+fn street_lamps_world_transform_basis_and_knocked_down_pole() {
+    use prototype_rtx::street_lamps::{
+        kelvin_to_rgb, orthonormalize_basis_rows, transform_world_direction, transform_world_point,
+    };
+
+    // Upright pole at (100, 5, -40) with non-uniform scale (2, 1.5, 2)
+    let upright_scaled = [
+        [2.0, 0.0, 0.0, 0.0],
+        [0.0, 1.5, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0],
+        [100.0, 5.0, -40.0, 1.0],
+    ];
+    let p = transform_world_point(&upright_scaled, [0.0, 6.0, 1.0]);
+    assert!((p[0] - 100.0).abs() < 1e-4);
+    assert!((p[1] - 14.0).abs() < 1e-4);
+    assert!((p[2] - -38.0).abs() < 1e-4);
+
+    // Direction MUST be unit-length and ignore non-uniform matrix scaling.
+    let dir = transform_world_direction(&upright_scaled, [0.0, -1.0, 0.0]);
+    assert!((dir[0]).abs() < 1e-4 && (dir[1] + 1.0).abs() < 1e-4 && (dir[2]).abs() < 1e-4);
+
+    // Pole knocked down 90 deg around +Z so local +Y maps to world +X:
+    // Row0 (+X_local) -> (0, -1, 0), Row1 (+Y_local) -> (1, 0, 0), Row2 (+Z_local) -> (0, 0, 1)
+    let knocked_down = [
+        [0.0, -1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [10.0, 0.5, 20.0, 1.0],
+    ];
+    let p_fallen = transform_world_point(&knocked_down, [0.0, 6.0, 0.0]);
+    assert!((p_fallen[0] - 16.0).abs() < 1e-4);
+    assert!((p_fallen[1] - 0.5).abs() < 1e-4);
+    assert!((p_fallen[2] - 20.0).abs() < 1e-4);
+
+    // Local down (0, -1, 0) rotates with the fallen pole to world (-1, 0, 0).
+    let d_fallen = transform_world_direction(&knocked_down, [0.0, -1.0, 0.0]);
+    assert!((d_fallen[0] + 1.0).abs() < 1e-4 && d_fallen[1].abs() < 1e-4 && d_fallen[2].abs() < 1e-4);
+
+    // Basis orthonormalization produces mutually orthogonal unit rows.
+    let basis = orthonormalize_basis_rows(&upright_scaled);
+    for row in &basis {
+        let len = (row[0] * row[0] + row[1] * row[1] + row[2] * row[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-4);
+    }
+
+    // Kelvin -> RGB warm sodium (2700K) is warmer than daylight (6500K).
+    let warm = kelvin_to_rgb(2700.0);
+    let cool = kelvin_to_rgb(6500.0);
+    assert!(warm[0] > warm[1] && warm[1] > warm[2]);
+    assert!(cool[2] > warm[2] + 0.3);
+}
+
+#[test]
+fn street_lamps_dedup_tracker_restir_hash_and_handle_cache() {
+    use prototype_rtx::policy::api_lights_policy::make_api_light_hash;
+    use prototype_rtx::street_lamps::{
+        build_budgeted_street_emitters, push_dedup_pole_draw, EmitterKey, ObservedPoleDraw,
+        PoleTracker, StreetLampHandleCache, StreetLampProfile, StreetLampsConfig,
+        STREET_LAMP_NS_BULB, STREET_LAMP_NS_MAIN,
+    };
+
+    let make_world = |x: f32, y: f32, z: f32| {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, z, 1.0],
+        ]
+    };
+
+    // Per-frame deduplication within 0.25m for same profile (multi-pass draw filtering).
+    let mut frame1 = Vec::new();
+    assert!(push_dedup_pole_draw(
+        &mut frame1,
+        ObservedPoleDraw {
+            profile_idx: 0,
+            world: make_world(10.0, 0.0, 20.0),
+            origin: [10.0, 0.0, 20.0],
+        }
+    ));
+    assert!(!push_dedup_pole_draw(
+        &mut frame1,
+        ObservedPoleDraw {
+            profile_idx: 0,
+            world: make_world(10.1, 0.0, 20.05),
+            origin: [10.1, 0.0, 20.05],
+        }
+    ));
+    assert!(push_dedup_pole_draw(
+        &mut frame1,
+        ObservedPoleDraw {
+            profile_idx: 0,
+            world: make_world(25.0, 0.0, 20.0),
+            origin: [25.0, 0.0, 20.0],
+        }
+    ));
+    assert_eq!(frame1.len(), 2);
+
+    // Tracker keeps exact pole_id even as a knocked-down pole moves 0.8m/frame AND across
+    // brief occlusion grace frames without resetting ReSTIR hashes.
+    let mut tracker = PoleTracker::new(4);
+    let poles_f1 = tracker.update(&frame1);
+    assert_eq!(poles_f1.len(), 2);
+    let id_a = poles_f1[0].pole_id;
+    let id_b = poles_f1[1].pole_id;
+    assert_ne!(id_a, id_b);
+
+    // Move pole A by 0.8m (simulating knocked-down flying pole) and omit pole B for 2 frames.
+    let frame2 = vec![ObservedPoleDraw {
+        profile_idx: 0,
+        world: make_world(10.8, 0.2, 20.1),
+        origin: [10.8, 0.2, 20.1],
+    }];
+    let poles_f2 = tracker.update(&frame2);
+    assert_eq!(poles_f2.len(), 1);
+    assert_eq!(poles_f2[0].pole_id, id_a, "Moving pole must retain stable ID");
+
+    // Pole B returns after 2 missing frames -> keeps same ID.
+    let frame3 = vec![
+        ObservedPoleDraw {
+            profile_idx: 0,
+            world: make_world(11.4, 0.4, 20.2),
+            origin: [11.4, 0.4, 20.2],
+        },
+        ObservedPoleDraw {
+            profile_idx: 0,
+            world: make_world(25.0, 0.0, 20.0),
+            origin: [25.0, 0.0, 20.0],
+        },
+    ];
+    let poles_f3 = tracker.update(&frame3);
+    assert_eq!(poles_f3[0].pole_id, id_a);
+    assert_eq!(poles_f3[1].pole_id, id_b);
+
+    // Namespace isolation vs api_lights (`0x50` prefix) and Main vs BulbGlow.
+    let main_key = EmitterKey::for_pole(id_a, 0, STREET_LAMP_NS_MAIN);
+    let bulb_key = EmitterKey::for_pole(id_a, 0, STREET_LAMP_NS_BULB);
+    let main_hash = main_key.to_api_hash(0);
+    let bulb_hash = bulb_key.to_api_hash(0);
+    let api_hash = make_api_light_hash(id_a, 0);
+    assert_ne!(main_hash >> 56, api_hash >> 56);
+    assert_ne!(bulb_hash >> 56, api_hash >> 56);
+    assert_ne!(main_hash >> 56, bulb_hash >> 56);
+
+    // Handle cache reuses static handles (0 Create/Destroy) regardless of camera reorder,
+    // and bumps generation hash when pole moves.
+    let mut cfg = StreetLampsConfig::default();
+    let mut prof = StreetLampProfile::default();
+    prof.num_vertices = 400;
+    prof.prim_count = 600;
+    prof.dual_lamp = true;
+    prof.bulb_glow_enabled = true;
+    cfg.profiles.push(prof);
+
+    let (emitters_cam1, stats1) =
+        build_budgeted_street_emitters(&poles_f3, &cfg, [0.0, 2.0, 0.0], [1.0, 0.0, 0.0], 1.0);
+    assert_eq!(stats1.main_emitters, 4); // 2 dual poles = 4 main beams
+    assert_eq!(stats1.bulb_emitters, 4); // 4 companion BulbGlow micro-emitters
+
+    let mut next_h = 100u32;
+    let mut cache = StreetLampHandleCache::<u32>::new(4);
+    let s1 = cache.sync(
+        &emitters_cam1,
+        |_, _| {
+            next_h += 1;
+            Some(next_h)
+        },
+        |_| {},
+        |_| {},
+    );
+    assert_eq!(s1.created, 8);
+    assert_eq!(s1.active_drawn, 8);
+
+    // Camera moves to the opposite side reversing sort order -> ZERO recreations!
+    let (emitters_cam2, _) =
+        build_budgeted_street_emitters(&poles_f3, &cfg, [40.0, 2.0, 20.0], [-1.0, 0.0, 0.0], 1.0);
+    let s2 = cache.sync(
+        &emitters_cam2,
+        |_, _| {
+            next_h += 1;
+            Some(next_h)
+        },
+        |_| {},
+        |_| {},
+    );
+    assert_eq!(s2.created, 0, "Reordering by camera must NOT recreate Remix handles");
+    assert_eq!(s2.destroyed, 0);
+    assert_eq!(s2.cache_hits, 8);
+}
+
+#[test]
+fn street_lamps_day_night_cycle_forward_bias_fade_and_ini_roundtrip() {
+    use prototype_rtx::policy::ini_codec::{update_ini_text, IniSettingsBundle};
+    use prototype_rtx::street_lamps::{
+        build_budgeted_street_emitters, parse_street_lamps_ini, DayNightCycle, StreetLampProfile,
+        StreetLampsConfig, TrackedPole,
+    };
+
+    let mut cfg = StreetLampsConfig::default();
+    cfg.dusk_start = 0.40;
+    cfg.night_full = 0.12;
+
+    // 1. Global Day/Dusk/Night cycle with smoothstep + EMA + ForceOn + daylight zero-submit.
+    let mut dn = DayNightCycle::new();
+    // Bright midday sky (elev +45 deg, bright ps c3): night_factor == 0.0
+    let day_nf = dn.step(Some((45.0, [1.2, 1.15, 1.05])), &cfg);
+    assert_eq!(day_nf, 0.0);
+
+    // Smooth dusk transition -> gradually rises across frames (never snaps abruptly)
+    let dusk_nf1 = dn.step(Some((12.0, [0.95, 0.65, 0.40])), &cfg);
+    let dusk_nf2 = dn.step(Some((12.0, [0.95, 0.65, 0.40])), &cfg);
+    assert!(dusk_nf1 > 0.0 && dusk_nf2 > dusk_nf1 && dusk_nf2 < 1.0);
+
+    // Night with dim moonlight even at +35 deg elevation -> approaches 1.0 cleanly.
+    let mut night_nf = 0.0;
+    for _ in 0..200 {
+        night_nf = dn.step(Some((35.0, [0.06, 0.08, 0.12])), &cfg);
+    }
+    assert!(night_nf > 0.99);
+
+    // ForceOn overrides bright midday to 1.0.
+    let mut force_cfg = cfg.clone();
+    force_cfg.force_on = true;
+    let mut dn_day = DayNightCycle::new();
+    assert_eq!(dn_day.step(Some((55.0, [1.5, 1.5, 1.5])), &force_cfg), 1.0);
+
+    // 2. Forward Bias + rear reflection retention (~25m) + last-25% smoothstep fade.
+    let mut prof = StreetLampProfile::default();
+    prof.num_vertices = 320;
+    prof.prim_count = 480;
+    prof.offset1 = [0.0, 6.0, 0.0];
+    prof.bulb_glow_enabled = false;
+    cfg.profiles.push(prof);
+    cfg.max_count = 2;
+    cfg.max_distance = 100.0;
+    cfg.rear_keep_distance = 25.0;
+    cfg.fade_fraction = 0.25;
+
+    let mk_pole = |id: u64, x: f32, z: f32| TrackedPole {
+        pole_id: id,
+        profile_idx: 0,
+        origin: [x, 0.0, z],
+        world: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, 0.0, z, 1.0],
+        ],
+        last_seen_frame: 1,
+    };
+    // Camera at origin looking +Z:
+    // - pole 1: 15m behind (-Z) -> MUST be kept for rear reflections!
+    // - pole 2: 50m ahead (+Z) -> kept (forward bias!)
+    // - pole 3: 50m behind (-Z) -> dropped (outside rear_keep_distance & behind!)
+    let poles = vec![mk_pole(1, 0.0, -15.0), mk_pole(2, 0.0, 50.0), mk_pole(3, 0.0, -50.0)];
+    let (selected, _) =
+        build_budgeted_street_emitters(&poles, &cfg, [0.0, 6.0, 0.0], [0.0, 0.0, 1.0], 1.0);
+    assert_eq!(selected.len(), 2);
+    assert!(selected.iter().any(|e| (e.position[2] + 15.0).abs() < 0.1));
+    assert!(selected.iter().any(|e| (e.position[2] - 50.0).abs() < 0.1));
+
+    // Smoothstep fade over last 25% (75..100m): pole at 90m is noticeably dimmer than at 40m.
+    cfg.max_count = 10;
+    let fade_poles = vec![mk_pole(10, 0.0, 40.0), mk_pole(11, 0.0, 90.0)];
+    let (faded, _) =
+        build_budgeted_street_emitters(&fade_poles, &cfg, [0.0, 6.0, 0.0], [0.0, 0.0, 1.0], 1.0);
+    assert_eq!(faded.len(), 2);
+    let r_near = faded.iter().find(|e| (e.position[2] - 40.0).abs() < 0.1).unwrap().radiance[0];
+    let r_far = faded.iter().find(|e| (e.position[2] - 90.0).abs() < 0.1).unwrap().radiance[0];
+    assert!(r_far > 0.0 && r_far < r_near * 0.5, "Pole at 90m must smoothly fade before 100m cutoff");
+
+    // Daytime (`night_factor == 0.0`) produces ZERO emitters.
+    let (day_out, _) =
+        build_budgeted_street_emitters(&fade_poles, &cfg, [0.0, 6.0, 0.0], [0.0, 0.0, 1.0], 0.0);
+    assert!(day_out.is_empty());
+
+    // 3. Comment-preserving INI round-trip for `[StreetLamps]` + `[StreetLamp.0..N]` + deletion.
+    let mut bundle = IniSettingsBundle::default();
+    bundle.street_lamps.max_count = 48;
+    bundle.street_lamps.max_distance = 135.0;
+    let mut p0 = StreetLampProfile::default();
+    p0.name = String::from("DoubleBoulevard");
+    p0.num_vertices = 512;
+    p0.prim_count = 768;
+    p0.tex_hash = 0xDEAD_BEEF_CAFE_1234;
+    p0.dual_lamp = true;
+    p0.offset1 = [0.25, 6.45, 1.30];
+    p0.offset2 = [-0.25, 6.45, -1.30];
+    p0.color_temp_k = 2400.0;
+    bundle.street_lamps.profiles.push(p0);
+
+    let seed_ini = "; User comment preserved\r\n[PS_0123456789ABCDEF]\r\nAlbedoSampler=2\r\n\r\n[StreetLamp.1]\r\nName=StaleDeleted\r\nNumVertices=99\r\nPrimitiveCount=99\r\n";
+    let written = update_ini_text(seed_ini, &bundle);
+    assert!(written.contains("; User comment preserved"));
+    assert!(written.contains("[PS_0123456789ABCDEF]"));
+    assert!(!written.contains("StaleDeleted"), "Deleted [StreetLamp.N] section must be pruned");
+
+    let reparsed = parse_street_lamps_ini(&written);
+    assert_eq!(reparsed.max_count, 48);
+    assert!((reparsed.max_distance - 135.0).abs() < 0.01);
+    assert_eq!(reparsed.profiles.len(), 1);
+    assert_eq!(reparsed.profiles[0].name, "DoubleBoulevard");
+    assert_eq!(reparsed.profiles[0].num_vertices, 512);
+    assert_eq!(reparsed.profiles[0].prim_count, 768);
+    assert_eq!(reparsed.profiles[0].tex_hash, 0xDEAD_BEEF_CAFE_1234);
+    assert!(reparsed.profiles[0].dual_lamp);
+    assert!((reparsed.profiles[0].offset1[1] - 6.45).abs() < 0.01);
+    assert!((reparsed.profiles[0].offset2[2] + 1.30).abs() < 0.01);
+}
+
+#[test]
+fn road_fill_point_filter_tracker_ui_glyphs_and_expanded_lamp_ini() {
+    use prototype_rtx::overlay::ttf_font::{bake_ttf_atlas_cpu, overlay_font_charset};
+    use prototype_rtx::policy::api_lights_policy::{
+        convert_and_budget_lights_tracked, is_fake_road_fill_point_light, rgb_saturation,
+        DynamicPointTracker,
+    };
+    use prototype_rtx::policy::ini_codec::{update_ini_text, IniSettingsBundle};
+    use prototype_rtx::street_lamps::{parse_street_lamps_ini, StreetLampProfile};
+
+    // 1. Saturation math & surgical road-fill Point filter with cross-frame motion/flicker tracker.
+    assert!((rgb_saturation([1.0, 1.0, 1.0]) - 0.0).abs() < 1e-4);
+    assert!((rgb_saturation([1.0, 0.2, 0.1]) - 0.9).abs() < 1e-4);
+
+    let mut cfg = RemixApiConfig::default();
+    assert!(cfg.lights_filter_road_fill);
+    assert!((cfg.lights_road_fill_min_range - 25.0).abs() < 1e-4);
+    assert!((cfg.lights_road_fill_max_saturation - 0.60).abs() < 1e-4);
+    cfg.lights_max_count = 32;
+    cfg.lights_radius = 120.0;
+    cfg.lights_split_vehicle_headlights = false;
+
+    let mk_pt = |id: u64, pos: [f32; 3], rgb: [f32; 3], intensity: f32, range: f32| RawEngineLight {
+        source_id: id,
+        name_hash: id as u32,
+        tuid: 0,
+        light_type: EngineLightType::Point,
+        position: pos,
+        direction: [0.0, -1.0, 0.0],
+        right: [1.0, 0.0, 0.0],
+        color_rgb: rgb,
+        intensity,
+        diffuse_mult: 1.0,
+        atten_type: 1,
+        range_start: 0.5,
+        range_end: range,
+        inner_cone_full_rad: 0.0,
+        outer_cone_delta_rad: 0.0,
+        softness: 0.0,
+        is_dynamic: false,
+        is_shadow_caster: false,
+        flag_190: 1,
+        light_group: 0,
+        flag_216: 0,
+        has_user_data: false,
+    };
+
+    // Real [LIGHT-DUMP] #00 road fill (end=32m, sat=0.50, tUID=0, grp=0, f216=0, sh160=0, f190=1, userData=null)
+    let road_orb = mk_pt(1, [-57.37, 17.38, -148.87], [1.0, 0.767, 0.501], 1.0, 32.0);
+    // Real [LIGHT-DUMP] #07 high-altitude fill (end=50m, sat=0.42, tUID=0, grp=0, f216=0, sh160=0, f190=1, userData=null)
+    let high_fill_orb = mk_pt(10, [1.67, 35.41, -148.40], [0.580, 1.000, 0.825], 1.0, 50.0);
+    let moving_orb = mk_pt(2, [2.0, 1.5, 12.0], [1.0, 0.95, 0.88], 1.5, 32.0);
+    let flicker_orb = mk_pt(3, [-2.0, 1.5, 12.0], [1.0, 0.93, 0.86], 1.8, 32.0);
+    // Real [LIGHT-DUMP] #11 local red neon point lamp (end=12m < 25m, sat=0.86)
+    let local_red_lamp = mk_pt(4, [4.0, 1.5, 14.0], [0.873, 0.121, 0.158], 1.0, 12.0);
+    let compact_fill = mk_pt(5, [-4.0, 3.5, 14.0], [0.72, 0.88, 1.0], 1.4, 14.0);
+    let flash_core = mk_pt(6, [0.0, 2.0, 22.0], [1.0, 0.96, 0.92], 6.5, 30.0);
+    // Dynamic FX Point (fire/explosion: userData != null, f190 == 0) -> KEEP even at 50m / sat=0.0!
+    let mut fx_point_ud = mk_pt(11, [3.0, 2.0, 16.0], [1.0, 1.0, 1.0], 1.5, 50.0);
+    fx_point_ud.has_user_data = true;
+    let mut fx_point_f190 = mk_pt(12, [3.5, 2.0, 16.0], [1.0, 1.0, 1.0], 1.5, 50.0);
+    fx_point_f190.flag_190 = 0;
+    // Named / grouped / prop / shadow Point lights -> KEEP even at 50m / sat=0.0!
+    let mut named_point = mk_pt(13, [4.0, 2.0, 16.0], [1.0, 1.0, 1.0], 1.5, 50.0);
+    named_point.tuid = 0xFF37_E9FE_C380_FEB7;
+    let mut grouped_point = mk_pt(14, [4.5, 2.0, 16.0], [1.0, 1.0, 1.0], 1.5, 50.0);
+    grouped_point.light_group = 0xFFFF_FFFF;
+    let mut prop_point = mk_pt(15, [5.0, 2.0, 16.0], [1.0, 1.0, 1.0], 1.5, 50.0);
+    prop_point.flag_216 = 1;
+    let mut shadow_point = mk_pt(16, [5.5, 2.0, 16.0], [1.0, 1.0, 1.0], 1.5, 50.0);
+    shadow_point.is_shadow_caster = true;
+    // Real [LIGHT-DUMP] #00 entrance Spot (tUID=0) & #01 storefront prop Spot (tUID!=0, grp=0xFFFFFFFF, f216=1)
+    let entrance_spot = RawEngineLight {
+        source_id: 7,
+        name_hash: 7,
+        tuid: 0,
+        light_type: EngineLightType::Spot,
+        position: [1.0, 3.0, 8.0],
+        direction: [0.0, -1.0, 0.0],
+        right: [1.0, 0.0, 0.0],
+        color_rgb: [0.580, 1.000, 0.825],
+        intensity: 1.0,
+        diffuse_mult: 1.0,
+        atten_type: 1,
+        range_start: 4.0,
+        range_end: 15.0,
+        inner_cone_full_rad: 1.047,
+        outer_cone_delta_rad: 0.384,
+        softness: 0.0,
+        is_dynamic: false,
+        is_shadow_caster: false,
+        flag_190: 1,
+        light_group: 0,
+        flag_216: 0,
+        has_user_data: false,
+    };
+    let storefront_spot = RawEngineLight {
+        source_id: 8,
+        name_hash: 8,
+        tuid: 0xFF37_E9FE_C380_FEB7,
+        light_type: EngineLightType::Spot,
+        position: [2.0, 5.0, 12.0],
+        direction: [0.0, -1.0, 0.0],
+        right: [-1.0, 0.0, 0.0],
+        color_rgb: [1.000, 0.910, 0.790],
+        intensity: 1.8,
+        diffuse_mult: 1.0,
+        atten_type: 1,
+        range_start: 8.0,
+        range_end: 12.0,
+        inner_cone_full_rad: 0.900,
+        outer_cone_delta_rad: 0.400,
+        softness: 0.0,
+        is_dynamic: false,
+        is_shadow_caster: false,
+        flag_190: 1,
+        light_group: 0xFFFF_FFFF,
+        flag_216: 1,
+        has_user_data: false,
+    };
+
+    assert!(is_fake_road_fill_point_light(&road_orb, 32.0, false, &cfg));
+    assert!(is_fake_road_fill_point_light(&high_fill_orb, 50.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&road_orb, 32.0, true, &cfg));
+    assert!(!is_fake_road_fill_point_light(&local_red_lamp, 12.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&compact_fill, 14.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&flash_core, 30.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&fx_point_ud, 50.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&fx_point_f190, 50.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&named_point, 50.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&grouped_point, 50.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&prop_point, 50.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&shadow_point, 50.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&entrance_spot, 15.0, false, &cfg));
+    assert!(!is_fake_road_fill_point_light(&storefront_spot, 12.0, false, &cfg));
+
+    // Place road_orb and high_fill_orb within camera range for budgeting test.
+    let mut road_orb_near = road_orb;
+    road_orb_near.position = [0.0, 3.0, 15.0];
+    let mut high_fill_near = high_fill_orb;
+    high_fill_near.position = [1.0, 12.0, 20.0];
+
+    let cam_eye = [0.0, 2.0, 0.0];
+    let cam_fwd = [0.0, 0.0, 1.0];
+    let mut tracker = DynamicPointTracker::new();
+
+    // Frame 1: road_orb_near, high_fill_near, moving_orb, and flicker_orb look stationary -> 4 filtered;
+    // local_red_lamp, compact_fill, flash_core, fx_point_ud, fx_point_f190, named_point, entrance_spot, storefront_spot kept (8).
+    let f1 = vec![
+        road_orb_near,
+        high_fill_near,
+        moving_orb,
+        flicker_orb,
+        local_red_lamp,
+        compact_fill,
+        flash_core,
+        fx_point_ud,
+        fx_point_f190,
+        named_point,
+        entrance_spot,
+        storefront_spot,
+    ];
+    let res1 = convert_and_budget_lights_tracked(&f1, &cam_eye, &cam_fwd, true, true, &cfg, Some(&mut tracker));
+    assert_eq!(res1.filtered_road_fill, 4);
+    assert_eq!(res1.lights.len(), 8);
+
+    // Frame 2: moving_orb moves 0.30m and flicker_orb drops intensity by 22% -> BOTH now kept!
+    // Only static road_orb_near and high_fill_near remain filtered (filtered_road_fill == 2, 10 lights kept).
+    let mut moving_orb_f2 = moving_orb;
+    moving_orb_f2.position[2] += 0.30;
+    let mut flicker_orb_f2 = flicker_orb;
+    flicker_orb_f2.intensity = 1.4;
+    let f2 = vec![
+        road_orb_near,
+        high_fill_near,
+        moving_orb_f2,
+        flicker_orb_f2,
+        local_red_lamp,
+        compact_fill,
+        flash_core,
+        fx_point_ud,
+        fx_point_f190,
+        named_point,
+        entrance_spot,
+        storefront_spot,
+    ];
+    let res2 = convert_and_budget_lights_tracked(&f2, &cam_eye, &cam_fwd, true, true, &cfg, Some(&mut tracker));
+    assert_eq!(res2.filtered_road_fill, 2);
+    assert_eq!(res2.lights.len(), 10);
+    assert!(
+        !res2.lights.iter().any(|l| l.stable_id == road_orb_near.source_id),
+        "Static anonymous road-fill orb must stay filtered"
+    );
+    assert!(
+        !res2.lights.iter().any(|l| l.stable_id == high_fill_near.source_id),
+        "Static anonymous high-altitude fill orb must stay filtered"
+    );
+    assert!(res2.lights.iter().any(|l| l.stable_id == moving_orb.source_id));
+    assert!(res2.lights.iter().any(|l| l.stable_id == flicker_orb.source_id));
+    assert!(res2.lights.iter().any(|l| l.stable_id == fx_point_ud.source_id));
+    assert!(res2.lights.iter().any(|l| l.stable_id == named_point.source_id));
+    assert!(res2.lights.iter().any(|l| l.stable_id == entrance_spot.source_id));
+    assert!(res2.lights.iter().any(|l| l.stable_id == storefront_spot.source_id));
+
+    // Verify INI alias parsing for ApiLightsFilterRoadFillPoints / ApiLightsRoadFillMaxSat.
+    let alias_ini = "[RemixApi]\nApiLightsFilterRoadFillPoints=0\nApiLightsRoadFillMinRange=28.0\nApiLightsRoadFillMaxSat=0.55\n";
+    let parsed_alias = parse_remix_api_ini(alias_ini);
+    assert!(!parsed_alias.lights_filter_road_fill);
+    assert!((parsed_alias.lights_road_fill_min_range - 28.0).abs() < 1e-4);
+    assert!((parsed_alias.lights_road_fill_max_saturation - 0.55).abs() < 1e-4);
+
+    // 2. INI persistence for road-fill filter + expanded street lamp limits (15k / 15.0 / 2.5k).
+    let mut bundle = IniSettingsBundle::default();
+    bundle.remix_api.lights_filter_road_fill = true;
+    bundle.remix_api.lights_road_fill_min_range = 10.5;
+    bundle.remix_api.lights_road_fill_max_saturation = 0.42;
+    bundle.street_lamps.volumetric_scale = 12.5;
+    let mut prof = StreetLampProfile::default();
+    prof.num_vertices = 415;
+    prof.prim_count = 274;
+    prof.intensity = 12_000.0;
+    prof.bulb_glow_intensity = 2_200.0;
+    bundle.street_lamps.profiles.push(prof);
+
+    let written = update_ini_text("", &bundle);
+    assert!(written.contains("ApiLightsFilterRoadFill=1"));
+    assert!(written.contains("ApiLightsRoadFillMinRange=10.50"));
+    assert!(written.contains("ApiLightsRoadFillMaxSaturation=0.42"));
+
+    let reparsed_lamps = parse_street_lamps_ini(&written);
+    assert!((reparsed_lamps.volumetric_scale - 12.5).abs() < 0.01);
+    assert!((reparsed_lamps.profiles[0].intensity - 12_000.0).abs() < 0.5);
+    assert!((reparsed_lamps.profiles[0].bulb_glow_intensity - 2_200.0).abs() < 0.5);
+
+    // 3. Guillemet glyphs '«' and '»' exist in TTF charset & rasterized atlas.
+    let charset = overlay_font_charset();
+    assert!(charset.contains(&'«'));
+    assert!(charset.contains(&'»'));
+    if let Some(atlas) = bake_ttf_atlas_cpu(18) {
+        assert!(atlas.glyphs.contains_key(&'«'));
+        assert!(atlas.glyphs.contains_key(&'»'));
+    }
+
+    // 4. Horizon backdrop F92D4727F26FC333 neutral slate baking + crashing helicopter shaders.
+    use prototype_rtx::policy::captured_uv_rules::captured_texcoord_index;
+    use prototype_rtx::shaders::shader_fixes::{
+        bake_backdrop_albedo, camo_vehicle_lod_register, vehicle_glass_registers,
+        verified_albedo_sampler,
+    };
+
+    // Crashing Apache fuselage (`746DAB866A7430BD`, camo=s5), detail (`0897CAB6309AB058`, s2),
+    // helicopter cockpit glass (`75179F770E169287`), and LOD fade registers.
+    assert_eq!(verified_albedo_sampler(0x746DAB866A7430BD), 5);
+    assert_eq!(verified_albedo_sampler(0x0897CAB6309AB058), 2);
+    assert_eq!(captured_texcoord_index(0x746DAB866A7430BD, 0x55E5128A4650EC9C), 0);
+    assert_eq!(captured_texcoord_index(0x0897CAB6309AB058, 0x061E02CDD8FB591E), 0);
+    assert_eq!(captured_texcoord_index(0x75179F770E169287, 0xF644E22BCABB85DA), 0);
+    assert_eq!(vehicle_glass_registers(0x9ACDD5C82A8C03CE, 0x569AA5D7D2C6048B), Some((50, 78, 68)));
+    assert_eq!(vehicle_glass_registers(0x75179F770E169287, 0xF644E22BCABB85DA), Some((48, 68, 66)));
+    assert_eq!(camo_vehicle_lod_register(0x8AA2D72E70D57A70, 0xC5916DDFA80000CD), 64);
+    assert_eq!(camo_vehicle_lod_register(0x746DAB866A7430BD, 0x55E5128A4650EC9C), 65);
+
+    // Horizon backdrop bake eliminates false-color green/orange masks while preserving exact alpha!
+    let src = [0xFF00_FF00u32, 0xFFFF_8040u32, 0x00FF_0000u32]; // neon green, peach-orange, transparent red
+    let mut dst = Vec::new();
+    bake_backdrop_albedo(&src, &mut dst);
+    assert_eq!(dst.len(), 3);
+    assert_eq!(dst[0] >> 24, 0xFF);
+    assert_eq!(dst[1] >> 24, 0xFF);
+    assert_eq!(dst[2] >> 24, 0x00);
+    for &px in &dst {
+        let r = ((px >> 16) & 0xFF) as i32;
+        let g = ((px >> 8) & 0xFF) as i32;
+        let b = (px & 0xFF) as i32;
+        assert!((60..=125).contains(&r) && (60..=125).contains(&g) && (60..=125).contains(&b));
+        assert!((r - g).abs() <= 12 && (b - r).abs() <= 16, "Baked horizon must be neutral slate, got ({r},{g},{b})");
+    }
+}
+
+#[test]
+fn d3d9_pe_export_iat_and_device_adoption_policy() {
+    use prototype_rtx::policy::d3d9_hook_policy::{
+        collect_unique_non_null, decide_device_adoption, is_dummy_probe_device,
+        parse_pe32_export_rva, parse_pe32_iat_entry_rva, DeviceAdoptionDecision, PeExportLookup,
+        D3DDEVTYPE_NULLREF,
+    };
+    use std::ffi::c_void;
+
+    // 1. Build a synthetic PE32 in-memory image with Export Directory + Import Directory.
+    let mut img = vec![0u8; 0x4000];
+    let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_cstr = |buf: &mut [u8], off: usize, s: &[u8]| {
+        buf[off..off + s.len()].copy_from_slice(s);
+        buf[off + s.len()] = 0;
+    };
+
+    img[0..2].copy_from_slice(b"MZ");
+    let e_lfanew = 0x80usize;
+    write_u32(&mut img, 0x3C, e_lfanew as u32);
+    img[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+    let opt = e_lfanew + 24;
+    write_u16(&mut img, opt, 0x010B); // PE32
+    write_u32(&mut img, opt + 56, 0x4000); // SizeOfImage
+    // DataDirectory[0] = Export Directory at 0x1000, size 0x400
+    write_u32(&mut img, opt + 96, 0x1000);
+    write_u32(&mut img, opt + 100, 0x400);
+    // DataDirectory[1] = Import Directory at 0x2000, size 0x100
+    write_u32(&mut img, opt + 104, 0x2000);
+    write_u32(&mut img, opt + 108, 0x100);
+
+    // Export Directory at 0x1000: 3 functions (normal, forwarded, EAT-hooked outside image).
+    write_u32(&mut img, 0x1000 + 20, 3); // NumberOfFunctions
+    write_u32(&mut img, 0x1000 + 24, 3); // NumberOfNames
+    write_u32(&mut img, 0x1000 + 28, 0x1040); // AddressOfFunctions
+    write_u32(&mut img, 0x1000 + 32, 0x1060); // AddressOfNames
+    write_u32(&mut img, 0x1000 + 36, 0x1080); // AddressOfNameOrdinals
+
+    write_u32(&mut img, 0x1040, 0x0000_3100); // ord 0: Direct3DCreate9 inside image
+    write_u32(&mut img, 0x1044, 0x0000_1200); // ord 1: forwarded string inside [0x1000..0x1400)
+    write_u32(&mut img, 0x1048, 0x0405_12D0); // ord 2: EAT hook outside SizeOfImage (0x4000)
+
+    write_u32(&mut img, 0x1060, 0x1100);
+    write_u32(&mut img, 0x1064, 0x1120);
+    write_u32(&mut img, 0x1068, 0x1140);
+    write_u16(&mut img, 0x1080, 0);
+    write_u16(&mut img, 0x1082, 1);
+    write_u16(&mut img, 0x1084, 2);
+
+    write_cstr(&mut img, 0x1100, b"Direct3DCreate9");
+    write_cstr(&mut img, 0x1120, b"ForwardedApi");
+    write_cstr(&mut img, 0x1140, b"Direct3DCreate9Ex");
+    write_cstr(&mut img, 0x1200, b"OTHERDLL.RealFunc");
+
+    assert_eq!(
+        parse_pe32_export_rva(&img, "Direct3DCreate9"),
+        PeExportLookup::Found { rva: 0x3100 }
+    );
+    assert_eq!(
+        parse_pe32_export_rva(&img, "ForwardedApi"),
+        PeExportLookup::Forwarded { rva: 0x1200 }
+    );
+    assert_eq!(
+        parse_pe32_export_rva(&img, "Direct3DCreate9Ex"),
+        PeExportLookup::OutsideImage { rva: 0x0405_12D0 }
+    );
+    assert_eq!(parse_pe32_export_rva(&img, "MissingExport"), PeExportLookup::NotFound);
+    assert_eq!(parse_pe32_export_rva(&[0u8; 32], "Direct3DCreate9"), PeExportLookup::InvalidPe);
+
+    // Import Directory at 0x2000: descriptor 0 = "D3D9.DLL" (case-insensitive match),
+    // INT at 0x2100 = [ordinal import, Hint/Name("Direct3DCreate9"), 0], IAT at 0x2200.
+    write_u32(&mut img, 0x2000, 0x2100); // OriginalFirstThunk
+    write_u32(&mut img, 0x2000 + 12, 0x2300); // Name
+    write_u32(&mut img, 0x2000 + 16, 0x2200); // FirstThunk
+    write_cstr(&mut img, 0x2300, b"D3D9.DLL");
+    write_u32(&mut img, 0x2100, 0x8000_0001); // ordinal #1 (must be skipped)
+    write_u32(&mut img, 0x2104, 0x2320); // Hint/Name entry at 0x2320
+    write_u32(&mut img, 0x2108, 0);
+    write_u16(&mut img, 0x2320, 9); // Hint
+    write_cstr(&mut img, 0x2322, b"Direct3DCreate9");
+
+    assert_eq!(parse_pe32_iat_entry_rva(&img, "d3d9.dll", "Direct3DCreate9"), Some(0x2204));
+    assert_eq!(parse_pe32_iat_entry_rva(&img, "d3d9.dll", "Direct3DCreate9Ex"), None);
+    assert_eq!(parse_pe32_iat_entry_rva(&img, "user32.dll", "Direct3DCreate9"), None);
+
+    // 2. Dummy probe device detection (1x1..16x16 or NULLREF; windowed 0x0 is REAL).
+    assert!(is_dummy_probe_device(1, 1, 1));
+    assert!(is_dummy_probe_device(16, 16, 1));
+    assert!(is_dummy_probe_device(1280, 720, D3DDEVTYPE_NULLREF));
+    assert!(!is_dummy_probe_device(0, 0, 1));
+    assert!(!is_dummy_probe_device(1280, 720, 1));
+    assert!(!is_dummy_probe_device(17, 17, 1));
+
+    // 3. Device adoption policy (real d3d9.dll prioritized over outer COM wrapper).
+    assert_eq!(
+        decide_device_adoption(false, false, false, false, true, false),
+        DeviceAdoptionDecision::AdoptInitial
+    );
+    assert_eq!(
+        decide_device_adoption(false, false, false, false, false, true),
+        DeviceAdoptionDecision::KeepExisting("dummy_or_nullref_device")
+    );
+    assert_eq!(
+        decide_device_adoption(true, true, false, true, true, false),
+        DeviceAdoptionDecision::KeepExisting("same_device_ptr")
+    );
+    // Nested wrapper CreateDevice returns after inner d3d9.dll CreateDevice already captured real device:
+    assert_eq!(
+        decide_device_adoption(true, true, false, false, false, false),
+        DeviceAdoptionDecision::KeepExisting("keep_inner_d3d9_over_outer_wrapper")
+    );
+    // Wrapper captured first, then real d3d9.dll device appears -> upgrade & rebind hooks:
+    assert_eq!(
+        decide_device_adoption(true, false, false, false, true, false),
+        DeviceAdoptionDecision::UpgradeToRealD3d9
+    );
+    // New real d3d9.dll device replaces earlier real device:
+    assert_eq!(
+        decide_device_adoption(true, true, false, false, true, false),
+        DeviceAdoptionDecision::ReplaceDevice
+    );
+
+    // 4. Candidate deduplication preserves order and strips nulls.
+    let a = 0x1000 as *mut c_void;
+    let b = 0x2000 as *mut c_void;
+    let c = 0x3000 as *mut c_void;
+    let (uniq, n) = collect_unique_non_null::<4>(&[
+        std::ptr::null_mut(),
+        a,
+        b,
+        a,
+        std::ptr::null_mut(),
+        c,
+        b,
+    ]);
+    assert_eq!(n, 3);
+    assert_eq!(&uniq[..n], &[a, b, c]);
+}
+
+#[test]
+fn light_dump_f11_policy_verdicts_top15_and_hex_format() {
+    use prototype_rtx::engine::lights::LIGHT_RAW_DUMP_BYTES;
+    use prototype_rtx::policy::api_lights_policy::{
+        evaluate_light_verdict, format_hex_dump_lines, select_nearest_indices, EngineLightType,
+        RawEngineLight,
+    };
+    use prototype_rtx::policy::hotkey_policy::{plugin_hotkey, HotkeyEdge, VK_LIGHT_DUMP_F11};
+    use prototype_rtx::policy::remix_api_policy::RemixApiConfig;
+
+    // 1. F11 key code (0x7A) does not collide with F6..F10 / Insert and debounces on hold.
+    assert_eq!(VK_LIGHT_DUMP_F11, 0x7A);
+    for a in 0..4u32 {
+        assert_ne!(plugin_hotkey(a, 0x77), VK_LIGHT_DUMP_F11);
+    }
+    let mut edge = HotkeyEdge::default();
+    assert!(edge.pressed(true, true));
+    assert!(!edge.pressed(true, true)); // held -> no spam
+    assert!(!edge.pressed(false, true)); // released
+    assert!(!edge.pressed(true, false)); // blocked when unfocused/Alt held
+    assert!(!edge.pressed(false, false));
+    assert!(edge.pressed(true, true)); // clean re-press
+
+    // 2. 0xC0 (192) byte hex dump formatting: 12 lines (+0x00 .. +0xB0), 16 bytes/line.
+    let raw_bytes: Vec<u8> = (0..LIGHT_RAW_DUMP_BYTES as u8).collect();
+    let lines = format_hex_dump_lines(&raw_bytes);
+    assert_eq!(lines.len(), 12);
+    assert_eq!(
+        lines[0],
+        "+0x00: 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F"
+    );
+    assert_eq!(
+        lines[11],
+        "+0xB0: B0 B1 B2 B3 B4 B5 B6 B7 B8 B9 BA BB BC BD BE BF"
+    );
+
+    // 3. Top-15 nearest selection with NaN pushed last & deterministic tie-break.
+    let mut dists: Vec<(usize, f32)> = (0..22usize)
+        .map(|i| (0x1000 + i * 0x10, (22 - i) as f32 * 3.0))
+        .collect();
+    dists[5].1 = f32::NAN;
+    dists[0].1 = 6.0; // ties with i=20 (dist=6.0) -> lower ptr (0x1000) wins tie!
+    let top15 = select_nearest_indices(&dists, |x| x.1, |x| x.0, 15);
+    assert_eq!(top15.len(), 15);
+    assert_eq!(top15[0].0, 21); // dist=3.0
+    assert_eq!(top15[1].0, 0); // dist=6.0, ptr=0x1000
+    assert_eq!(top15[2].0, 20); // dist=6.0, ptr=0x1140
+    assert!(top15.iter().all(|&(idx, d)| idx != 5 && d.is_finite()));
+
+    // 4. Filter verdict matches FilterRoadFillPoints (with real dump metadata), rear360, split headlight, radius, and flux.
+    let mut cfg = RemixApiConfig::default();
+    assert!(cfg.lights_filter_road_fill);
+    assert!((cfg.lights_road_fill_min_range - 25.0).abs() < 1e-4);
+    assert!((cfg.lights_road_fill_max_saturation - 0.60).abs() < 1e-4);
+    cfg.lights_radius = 120.0;
+    cfg.rear_lights_radius = 60.0;
+    let eye = [0.0f32, 2.0, 0.0];
+    let fwd = [0.0f32, 0.0, 1.0];
+
+    // Real dump #00 road fill (end=32.0, sat=0.50, tUID=0, grp=0, f216=0, sh160=0, f190=1, userData=null) -> DROP
+    let road_fill = RawEngineLight {
+        source_id: 1,
+        name_hash: 0xAA,
+        tuid: 0,
+        light_type: EngineLightType::Point,
+        position: [0.0, 3.0, 12.0],
+        direction: [0.0, 0.0, 1.0],
+        right: [1.0, 0.0, 0.0],
+        color_rgb: [1.000, 0.767, 0.501],
+        intensity: 1.0,
+        diffuse_mult: 1.0,
+        atten_type: 1,
+        range_start: 0.5,
+        range_end: 32.0,
+        inner_cone_full_rad: 1.55,
+        outer_cone_delta_rad: 0.0,
+        softness: 0.0,
+        is_dynamic: false,
+        is_shadow_caster: false,
+        flag_190: 1,
+        light_group: 0,
+        flag_216: 0,
+        has_user_data: false,
+    };
+    let v_rf = evaluate_light_verdict(&road_fill, &eye, &fwd, true, true, false, &cfg);
+    assert!(v_rf.valid);
+    assert!(v_rf.anon_fill_metadata_match);
+    assert!(v_rf.road_fill_heuristic_match);
+    assert!(v_rf.filtered_by_road_fill);
+    assert!(!v_rf.would_pass_filters);
+    assert!(v_rf.final_radius > 0.05 && v_rf.final_flux > 0.0);
+
+    // Real dump #07 high-altitude fill (end=50.0, sat=0.42) -> DROP
+    let mut high_fill = road_fill;
+    high_fill.color_rgb = [0.580, 1.000, 0.825];
+    high_fill.range_end = 50.0;
+    let v_hf = evaluate_light_verdict(&high_fill, &eye, &fwd, true, true, false, &cfg);
+    assert!(v_hf.valid && v_hf.anon_fill_metadata_match && v_hf.filtered_by_road_fill && !v_hf.would_pass_filters);
+
+    // Same light when moving/flickering (dynamic) or with userData / tUID != 0 -> KEEP!
+    let v_dyn = evaluate_light_verdict(&road_fill, &eye, &fwd, true, true, true, &cfg);
+    assert!(!v_dyn.road_fill_heuristic_match);
+    assert!(!v_dyn.filtered_by_road_fill);
+    assert!(v_dyn.would_pass_filters);
+
+    let mut fx_pt = road_fill;
+    fx_pt.has_user_data = true;
+    let v_fx = evaluate_light_verdict(&fx_pt, &eye, &fwd, true, true, false, &cfg);
+    assert!(!v_fx.anon_fill_metadata_match && !v_fx.filtered_by_road_fill && v_fx.would_pass_filters);
+
+    let mut named_pt = road_fill;
+    named_pt.tuid = 0x1A95_A53B_FA2F_5BFD;
+    let v_named = evaluate_light_verdict(&named_pt, &eye, &fwd, true, true, false, &cfg);
+    assert!(!v_named.anon_fill_metadata_match && !v_named.filtered_by_road_fill && v_named.would_pass_filters);
+
+    // Real dump #11 local red Point (end=12.0, sat=0.86) -> KEEP!
+    let mut local_pt = road_fill;
+    local_pt.position = [0.0, 3.0, -25.0];
+    local_pt.color_rgb = [0.873, 0.121, 0.158];
+    local_pt.range_end = 12.0;
+    let v_rear = evaluate_light_verdict(&local_pt, &eye, &fwd, true, true, false, &cfg);
+    assert!(v_rear.is_rear && v_rear.rear_kept && !v_rear.rejected_by_distance && !v_rear.filtered_by_road_fill);
+
+    // Vehicle headlight Spot -> split into L/R pair with valid cone angles!
+    let mut headlight = road_fill;
+    headlight.light_type = EngineLightType::Spot;
+    headlight.direction = [0.0, -0.05, 1.0];
+    headlight.right = [1.0, 0.0, 0.0];
+    headlight.range_end = 30.0;
+    headlight.inner_cone_full_rad = 0.6;
+    headlight.outer_cone_delta_rad = 0.2;
+    let v_spot = evaluate_light_verdict(&headlight, &eye, &fwd, true, true, true, &cfg);
+    assert!(v_spot.valid && v_spot.split_vehicle_beam);
+    assert!(v_spot.outer_cone_deg > v_spot.inner_cone_deg);
+    assert!(v_spot.would_pass_filters);
+}
+
+#[test]
+fn v60_stability_static_ffp_color_stream_and_dynamic_ib_lru() {
+    use prototype_rtx::ffi::d3d9::{
+        D3DDECLMETHOD_DEFAULT, D3DDECLTYPE_FLOAT2, D3DDECLTYPE_FLOAT4, D3DDECLTYPE_UBYTE4N,
+        D3DDECLUSAGE_COLOR, D3DDECLUSAGE_NORMAL, D3DDECLUSAGE_POSITION, D3DDECLUSAGE_TEXCOORD,
+        D3DVERTEXELEMENT9,
+    };
+    use prototype_rtx::policy::static_ffp_policy::classify_decl_for_static_ffp;
+    use prototype_rtx::policy::vertex_range_policy::select_dynamic_ib_lru_victims;
+
+    // COLOR0 on dedicated stream 2 + quantized NORMAL0 on stream 3 must both appear in active_stream_mask
+    // so unbound/dynamic secondary streams cannot leak into StaticFfpBypass / merged BLAS.
+    let multi_stream_decl = [
+        D3DVERTEXELEMENT9 {
+            stream: 0,
+            offset: 0,
+            type_: D3DDECLTYPE_FLOAT4,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_POSITION,
+            usage_index: 0,
+        },
+        D3DVERTEXELEMENT9 {
+            stream: 1,
+            offset: 0,
+            type_: D3DDECLTYPE_FLOAT2,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_TEXCOORD,
+            usage_index: 0,
+        },
+        D3DVERTEXELEMENT9 {
+            stream: 2,
+            offset: 0,
+            type_: D3DDECLTYPE_UBYTE4N,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_COLOR,
+            usage_index: 0,
+        },
+        D3DVERTEXELEMENT9 {
+            stream: 3,
+            offset: 0,
+            type_: D3DDECLTYPE_UBYTE4N,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_NORMAL,
+            usage_index: 0,
+        },
+    ];
+    let info = classify_decl_for_static_ffp(&multi_stream_decl);
+    assert!(info.has_ffp_position);
+    assert!(info.has_color0);
+    assert!(info.has_quantized_normal);
+    assert_eq!(info.float_texcoord_mask, 0b1);
+    assert_eq!(info.active_stream_mask, 0b1111);
+
+    // Dynamic IB CPU mirror LRU eviction policy:
+    let mb = 1024 * 1024;
+    let budget = 4 * mb;
+    // Fits without eviction:
+    let entries = [(0x10, 2 * mb, 10u64), (0x20, mb, 20u64)];
+    assert_eq!(
+        select_dynamic_ib_lru_victims(&entries, 0x30, 3 * mb, mb, budget),
+        Some(vec![])
+    );
+    // Needs 2 MiB with 4 MiB already used -> evicts LRU keys in ascending touch order (0x10 then 0x30):
+    let full = [(0x20, mb, 50u64), (0x10, mb, 10u64), (0x30, mb, 20u64), (0x40, mb, 40u64)];
+    assert_eq!(
+        select_dynamic_ib_lru_victims(&full, 0x50, 4 * mb, 2 * mb, budget),
+        Some(vec![0x10, 0x30])
+    );
+    // Never evicts `exclude_key`, even if it has the smallest touch sequence:
+    assert_eq!(
+        select_dynamic_ib_lru_victims(&full, 0x10, 4 * mb, mb, budget),
+        Some(vec![0x30])
+    );
+    // Single allocation larger than total budget -> None:
+    assert_eq!(
+        select_dynamic_ib_lru_victims(&full, 0x99, 4 * mb, budget + 1, budget),
+        None
+    );
+}
+
+#[test]
+fn numos_sky_sync_math_engine_tod_parsing_and_ini_roundtrip() {
+    use prototype_rtx::bridge::sun_bridge::{parse_sun_ini, SunConfig};
+    use prototype_rtx::engine::lights::{
+        parse_global_amb_dir_core_bytes, select_primary_sky_light, LIGHT_CORE_BYTES,
+        ParsedGlobalLight,
+    };
+    use prototype_rtx::math::sun_math::{
+        angular_delta_deg, compute_numos_atmosphere_params, sun_pose_from_ray, SunPose,
+    };
+    use prototype_rtx::policy::ini_codec::{update_ini_text, IniSettingsBundle};
+    use prototype_rtx::policy::sky_reader_protocol::{
+        is_numos_sky, is_original_sky, is_sky_mode_fresh,
+    };
+
+    // 1. SkyReader protocol freshness & Original vs Numos mode classification.
+    assert!(is_sky_mode_fresh(1, 0));
+    assert!(is_sky_mode_fresh(1, 1500));
+    assert!(!is_sky_mode_fresh(1, 1501));
+    assert!(!is_sky_mode_fresh(0, 10));
+    assert!(is_original_sky(1, 0, 50));
+    assert!(!is_original_sky(1, 1, 50));
+    assert!(is_numos_sky(1, 1, 50));
+    assert!(is_numos_sky(1, 2, 1500));
+    assert!(!is_numos_sky(1, 0, 50));
+    assert!(!is_numos_sky(1, 1, 1600));
+    assert!(!is_numos_sky(2, 1, 50));
+
+    // 2. Exact Numos (sunElevation, sunRotation) <-> world-space light ray round-trip
+    //    matching Remix Plus v2.0.0 (`to_sun = (cos(el)*sin(rot), sin(el), cos(el)*cos(rot)) = -ray`).
+    for &(elev_deg, rot_deg) in &[
+        (45.0f32, 0.0f32),
+        (32.5, 90.0),
+        (18.0, 180.0),
+        (64.0, 270.0),
+        (12.25, 315.5),
+        (-10.0, 42.0),
+    ] {
+        let el = elev_deg.to_radians();
+        let rot = rot_deg.to_radians();
+        let ray = [-(el.cos() * rot.sin()), -el.sin(), -(el.cos() * rot.cos())];
+        let mut pose = SunPose::default();
+        assert!(sun_pose_from_ray(&ray, &mut pose));
+        assert!(
+            (pose.elevation - elev_deg).abs() < 1e-3,
+            "elev mismatch: got {} expected {}",
+            pose.elevation,
+            elev_deg
+        );
+        assert!(
+            angular_delta_deg(pose.rotation, rot_deg) < 1e-3,
+            "rot mismatch: got {} expected {}",
+            pose.rotation,
+            rot_deg
+        );
+    }
+    assert!((angular_delta_deg(359.5, 0.5) - 1.0).abs() < 1e-4);
+    assert!((angular_delta_deg(0.5, 359.5) - 1.0).abs() < 1e-4);
+
+    // 3. Numos atmosphere mapping: midday vs golden-hour sunset vs Prototype night moon-rig.
+    let midday_pose = SunPose {
+        ray: [0.0, -0.788, -0.615],
+        elevation: 52.0,
+        rotation: 125.0,
+    };
+    let midday =
+        compute_numos_atmosphere_params(&midday_pose, [1.15, 1.10, 1.02], None, 1.0).unwrap();
+    assert!((midday.sun_elevation_deg - 52.0).abs() < 1e-4);
+    assert!((midday.sun_rotation_deg - 125.0).abs() < 1e-4);
+    assert!((midday.sun_intensity - 1.50).abs() < 0.05);
+    assert!(midday.sun_illuminance[0] > 15.0 && midday.sun_illuminance[0] < 24.0);
+
+    let midday_boost =
+        compute_numos_atmosphere_params(&midday_pose, [1.15, 1.10, 1.02], None, 1.5).unwrap();
+    assert!((midday_boost.sun_intensity - midday.sun_intensity * 1.5).abs() < 1e-3);
+
+    // Sunset preserves low positive elevation and warm chromaticity.
+    let sunset_pose = SunPose {
+        ray: [-0.989, -0.148, 0.0],
+        elevation: 8.5,
+        rotation: 90.0,
+    };
+    let sunset = compute_numos_atmosphere_params(
+        &sunset_pose,
+        [1.0, 0.55, 0.25],
+        Some([0.45, 0.30, 0.25]),
+        1.0,
+    )
+    .unwrap();
+    assert!((sunset.sun_elevation_deg - 8.5).abs() < 1e-4);
+    assert!(sunset.sun_illuminance[0] > sunset.sun_illuminance[1]);
+    assert!(sunset.sun_illuminance[1] > sunset.sun_illuminance[2]);
+
+    // Prototype night moon-rig (dim cool light at +35 deg) dips Numos elevation below horizon.
+    let night_moon_pose = SunPose {
+        ray: [0.0, -0.5736, -0.8192],
+        elevation: 35.0,
+        rotation: 200.0,
+    };
+    let night = compute_numos_atmosphere_params(
+        &night_moon_pose,
+        [0.06, 0.08, 0.12],
+        Some([0.04, 0.06, 0.10]),
+        1.0,
+    )
+    .unwrap();
+    assert!(
+        night.sun_elevation_deg < -4.0,
+        "night moon rig should drive Numos below horizon, got {}",
+        night.sun_elevation_deg
+    );
+    assert!(night.sun_intensity < 0.45);
+    assert!(night.sun_illuminance[2] > night.sun_illuminance[0]);
+
+    // True below-horizon night preserves negative elevation verbatim.
+    let deep_night_pose = SunPose {
+        ray: [0.0, 0.2588, -0.9659],
+        elevation: -15.0,
+        rotation: 10.0,
+    };
+    let deep_night =
+        compute_numos_atmosphere_params(&deep_night_pose, [0.04, 0.05, 0.08], None, 1.0).unwrap();
+    assert!((deep_night.sun_elevation_deg + 15.0).abs() < 1e-4);
+
+    // 4. CollectFrameLights global Ambient (type=1) + Directional (type=2) binary parser & selector.
+    let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_f32 = |buf: &mut [u8], off: usize, v: f32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let make_global = |raw_type: u32,
+                       enabled: u8,
+                       shadow: u8,
+                       rgb: [f32; 3],
+                       intensity: f32,
+                       fwd: [f32; 3]|
+     -> [u8; LIGHT_CORE_BYTES] {
+        let mut raw = [0u8; LIGHT_CORE_BYTES];
+        raw[0x158] = enabled;
+        raw[0x160] = shadow;
+        write_u32(&mut raw, 0x18C, raw_type);
+        write_f32(&mut raw, 0xC8, rgb[0]);
+        write_f32(&mut raw, 0xCC, rgb[1]);
+        write_f32(&mut raw, 0xD0, rgb[2]);
+        write_f32(&mut raw, 0xD4, intensity);
+        write_f32(&mut raw, 0xE4, fwd[0]);
+        write_f32(&mut raw, 0xE8, fwd[1]);
+        write_f32(&mut raw, 0xEC, fwd[2]);
+        raw
+    };
+
+    let amb_raw = make_global(1, 1, 0, [0.20, 0.25, 0.35], 1.0, [0.0, -1.0, 0.0]);
+    let bounce_raw = make_global(2, 1, 0, [0.90, 0.85, 0.80], 1.5, [0.0, 0.8, 0.6]); // upward bounce
+    let fill_raw = make_global(2, 1, 0, [0.50, 0.50, 0.50], 1.0, [0.2, -0.5, 0.8]); // non-shadow fill
+    let sun_raw = make_global(2, 1, 1, [0.80, 0.70, 0.55], 1.2, [-0.4, -1.2, 0.8]); // shadow-casting sun
+    let disabled_raw = make_global(2, 0, 1, [1.0, 1.0, 1.0], 5.0, [0.0, -1.0, 0.0]);
+    let point_raw = make_global(3, 1, 0, [1.0, 0.5, 0.2], 2.0, [0.0, -1.0, 0.0]);
+
+    assert!(parse_global_amb_dir_core_bytes(&disabled_raw, 1.0).is_none());
+    assert!(parse_global_amb_dir_core_bytes(&point_raw, 1.0).is_none());
+
+    let parsed: Vec<ParsedGlobalLight> = [
+        parse_global_amb_dir_core_bytes(&amb_raw, 1.0).unwrap(),
+        parse_global_amb_dir_core_bytes(&bounce_raw, 1.0).unwrap(),
+        parse_global_amb_dir_core_bytes(&fill_raw, 1.0).unwrap(),
+        parse_global_amb_dir_core_bytes(&sun_raw, 1.25).unwrap(),
+    ]
+    .into_iter()
+    .collect();
+
+    let sky = select_primary_sky_light(&parsed, 7, 1234, 3);
+    assert!(sky.has_directional);
+    assert!(sky.dir_is_shadow_caster);
+    assert_eq!(sky.directional_count, 3);
+    assert!(sky.has_ambient);
+    assert_eq!(sky.ambient_count, 1);
+    assert!((sky.ambient_rgb[2] - 0.35).abs() < 1e-4);
+    // Sun directional intensity = 1.2 * 1.25 = 1.5, forward normalized from (-0.4, -1.2, 0.8).
+    assert!((sky.dir_intensity - 1.5).abs() < 1e-4);
+    assert!((sky.dir_color_rgb[0] - 1.2).abs() < 1e-4);
+    let flen = (sky.dir_forward[0] * sky.dir_forward[0]
+        + sky.dir_forward[1] * sky.dir_forward[1]
+        + sky.dir_forward[2] * sky.dir_forward[2])
+        .sqrt();
+    assert!((flen - 1.0).abs() < 1e-5);
+    assert!(sky.dir_forward[1] < -0.75);
+
+    // 5. `[Sun]` INI round-trip + `SyncNumosSky` alias compatibility.
+    let alias_ini = "[Sun]\r\nEnabled=1\r\nSyncNumosSky=0\r\nNumosSunIntensityScale=1.35\r\n";
+    let parsed_alias = parse_sun_ini(alias_ini);
+    assert!(parsed_alias.enabled);
+    assert!(!parsed_alias.sync_numos);
+    assert!((parsed_alias.numos_intensity_scale - 1.35).abs() < 1e-4);
+
+    let mut bundle = IniSettingsBundle::default();
+    bundle.sun = SunConfig {
+        enabled: true,
+        sync_numos: false,
+        enable_fallback: true,
+        radiance_scale: 2.5,
+        numos_intensity_scale: 1.45,
+    };
+    let orig_ini = "[Sun]\r\n; keep comment\r\nEnabled=1\r\nSyncNumos=1\r\nEnableFallbackLight=1\r\nRadianceScale=2.0\r\n";
+    let updated = update_ini_text(orig_ini, &bundle);
+    assert!(updated.contains("; keep comment"));
+    assert!(updated.contains("SyncNumos=0"));
+    assert!(updated.contains("NumosSunIntensityScale=1.45"));
+    let roundtrip = parse_sun_ini(&updated);
+    assert_eq!(roundtrip, bundle.sun);
+}
+
+#[test]
+fn v60_blas_pagefault_hardening_static_ffp_and_buffer_keepalive() {
+    use prototype_rtx::ffi::d3d9::{
+        D3DDECLMETHOD_DEFAULT, D3DDECLTYPE_FLOAT2, D3DDECLTYPE_FLOAT3, D3DDECLTYPE_UBYTE4N,
+        D3DDECLUSAGE_NORMAL, D3DDECLUSAGE_POSITION, D3DDECLUSAGE_TEXCOORD, D3DPT_TRIANGLELIST,
+        D3DPT_TRIANGLESTRIP, D3DVERTEXELEMENT9,
+    };
+    use prototype_rtx::policy::buffer_keepalive_policy::{
+        PinTouchOutcome, PinnedBufferTracker, GAME_BUFFER_KEEPALIVE_FRAMES,
+    };
+    use prototype_rtx::policy::static_ffp_policy::{
+        classify_decl_for_static_ffp, evaluate_static_ffp_candidate, StaticFfpCandidate,
+        StaticFfpReject,
+    };
+    use prototype_rtx::policy::vertex_range_policy::{
+        check_remix_v2_vertex_range, check_strict_ffp_blas_bounds, BoundStreamInfo,
+        CheckedDeclElement, VertexRangeCheck,
+    };
+
+    // 1. StaticFfpCandidate must reject non-zero BaseVertexIndex, non-zero stream offsets,
+    //    non-TRIANGLELIST primitives, quantized normals, unsupported decl methods/types, and
+    //    unverified IB index ranges (Vector A against Remix Plus 2.0.0 buildBLAS PageFaults).
+    let good_decl = classify_decl_for_static_ffp(&[
+        D3DVERTEXELEMENT9 {
+            stream: 0,
+            offset: 0,
+            type_: D3DDECLTYPE_FLOAT3,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_POSITION,
+            usage_index: 0,
+        },
+        D3DVERTEXELEMENT9 {
+            stream: 0,
+            offset: 12,
+            type_: D3DDECLTYPE_FLOAT2,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_TEXCOORD,
+            usage_index: 0,
+        },
+    ]);
+    assert!(good_decl.has_ffp_position);
+    assert!(!good_decl.has_quantized_normal);
+    assert!(!good_decl.has_unsupported_element);
+
+    let quantized_normal_decl = classify_decl_for_static_ffp(&[
+        D3DVERTEXELEMENT9 {
+            stream: 0,
+            offset: 0,
+            type_: D3DDECLTYPE_FLOAT3,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_POSITION,
+            usage_index: 0,
+        },
+        D3DVERTEXELEMENT9 {
+            stream: 0,
+            offset: 12,
+            type_: D3DDECLTYPE_UBYTE4N,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_NORMAL,
+            usage_index: 0,
+        },
+        D3DVERTEXELEMENT9 {
+            stream: 0,
+            offset: 16,
+            type_: D3DDECLTYPE_FLOAT2,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_TEXCOORD,
+            usage_index: 0,
+        },
+    ]);
+    assert!(quantized_normal_decl.has_quantized_normal);
+
+    let bad_method_decl = classify_decl_for_static_ffp(&[
+        D3DVERTEXELEMENT9 {
+            stream: 0,
+            offset: 0,
+            type_: D3DDECLTYPE_FLOAT3,
+            method: 1, // non-default tessellation/crossuv method
+            usage: D3DDECLUSAGE_POSITION,
+            usage_index: 0,
+        },
+        D3DVERTEXELEMENT9 {
+            stream: 0,
+            offset: 12,
+            type_: D3DDECLTYPE_FLOAT2,
+            method: D3DDECLMETHOD_DEFAULT,
+            usage: D3DDECLUSAGE_TEXCOORD,
+            usage_index: 0,
+        },
+    ]);
+    assert!(bad_method_decl.has_unsupported_element);
+
+    let base = StaticFfpCandidate {
+        bypass_enabled: true,
+        in_cooldown: false,
+        world: true,
+        capturing: false,
+        indexed: true,
+        user_memory: false,
+        special_pass: false,
+        sky_or_backdrop: false,
+        non_scene_camera: false,
+        sky_depth_state: false,
+        non_2d_texture: false,
+        vs_hash: 0x1234_5678,
+        has_world_and_wvp: true,
+        alpha_blend_enabled: false,
+        texcoord_index: 0,
+        decl: Some(good_decl),
+        invalid_stream_layout: false,
+        prim_type: D3DPT_TRIANGLELIST,
+        base_vertex: 0,
+        any_stream_offset_nonzero: false,
+        ib_range_verified: true,
+        any_buffer_mutated: false,
+        any_buffer_dynamic: false,
+    };
+    assert_eq!(evaluate_static_ffp_candidate(&base, &[]), StaticFfpReject::None);
+
+    let mut c = base;
+    c.in_cooldown = true;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &[]), StaticFfpReject::Cooldown);
+    c = base;
+    c.base_vertex = 4;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &[]), StaticFfpReject::UnsupportedGeometryOffset);
+    c = base;
+    c.base_vertex = -2;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &[]), StaticFfpReject::UnsupportedGeometryOffset);
+    c = base;
+    c.any_stream_offset_nonzero = true;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &[]), StaticFfpReject::UnsupportedGeometryOffset);
+    c = base;
+    c.prim_type = D3DPT_TRIANGLESTRIP;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &[]), StaticFfpReject::UnsupportedGeometryOffset);
+    c = base;
+    c.decl = Some(quantized_normal_decl);
+    assert_eq!(evaluate_static_ffp_candidate(&c, &[]), StaticFfpReject::UnsupportedDecl);
+    c = base;
+    c.decl = Some(bad_method_decl);
+    assert_eq!(evaluate_static_ffp_candidate(&c, &[]), StaticFfpReject::UnsupportedDecl);
+    c = base;
+    c.ib_range_verified = false;
+    assert_eq!(evaluate_static_ffp_candidate(&c, &[]), StaticFfpReject::UnverifiedRange);
+
+    // 1b. build_clean_ffp_declaration strips TANGENT(6), BINORMAL(7), COLOR1, and extra TEXCOORD1
+    //     while keeping ONLY POSITION0, float NORMAL0, COLOR0, and selected TEXCOORD[tci].
+    use prototype_rtx::ffi::d3d9::{D3DDECLTYPE_FLOAT4, D3DDECLUSAGE_COLOR, D3DDECL_END};
+    use prototype_rtx::policy::static_ffp_policy::{
+        build_clean_ffp_declaration, ffp_decl_active_stream_mask, STATIC_FFP_COOLDOWN_FRAMES,
+    };
+    use prototype_rtx::policy::vertex_range_policy::check_declared_indexed_ffp_bounds;
+    assert_eq!(STATIC_FFP_COOLDOWN_FRAMES, 5);
+
+    let noisy_shader_decl = [
+        D3DVERTEXELEMENT9 { stream: 0, offset: 0, type_: D3DDECLTYPE_FLOAT3, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_POSITION, usage_index: 0 },
+        D3DVERTEXELEMENT9 { stream: 0, offset: 12, type_: D3DDECLTYPE_FLOAT3, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_NORMAL, usage_index: 0 },
+        D3DVERTEXELEMENT9 { stream: 0, offset: 24, type_: D3DDECLTYPE_FLOAT4, method: D3DDECLMETHOD_DEFAULT, usage: 6, usage_index: 0 }, // TANGENT
+        D3DVERTEXELEMENT9 { stream: 3, offset: 0, type_: D3DDECLTYPE_FLOAT3, method: D3DDECLMETHOD_DEFAULT, usage: 7, usage_index: 0 },  // BINORMAL on unbound stream 3
+        D3DVERTEXELEMENT9 { stream: 1, offset: 0, type_: D3DDECLTYPE_UBYTE4N, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_COLOR, usage_index: 0 },
+        D3DVERTEXELEMENT9 { stream: 1, offset: 4, type_: D3DDECLTYPE_UBYTE4N, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_COLOR, usage_index: 1 }, // COLOR1
+        D3DVERTEXELEMENT9 { stream: 1, offset: 8, type_: D3DDECLTYPE_FLOAT2, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_TEXCOORD, usage_index: 0 },
+        D3DVERTEXELEMENT9 { stream: 2, offset: 0, type_: D3DDECLTYPE_FLOAT2, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_TEXCOORD, usage_index: 1 }, // extra TEXCOORD1
+        D3DDECL_END,
+    ];
+    let clean = build_clean_ffp_declaration(&noisy_shader_decl, 0)
+        .expect("Clean FFP decl must be built from static building decl");
+    // Must contain ONLY POSITION0, NORMAL0, COLOR0, TEXCOORD0 + D3DDECL_END (5 elements total).
+    assert_eq!(clean.len(), 5);
+    assert_eq!(clean[0].usage, D3DDECLUSAGE_POSITION);
+    assert_eq!(clean[1].usage, D3DDECLUSAGE_NORMAL);
+    assert_eq!(clean[2].usage, D3DDECLUSAGE_COLOR);
+    assert_eq!(clean[2].usage_index, 0);
+    assert_eq!(clean[3].usage, D3DDECLUSAGE_TEXCOORD);
+    assert_eq!(clean[3].usage_index, 0);
+    assert_eq!(clean[4], D3DDECL_END);
+    // Active stream mask must include ONLY streams 0 and 1 (NOT stream 2 or 3!).
+    assert_eq!(ffp_decl_active_stream_mask(&clean), 0b11);
+
+    // 2. Strict full-last-vertex-stride, element-within-stride, AND declared DIP bounds:
+    let elems = [CheckedDeclElement {
+        stream: 0,
+        offset: 0,
+        elem_size: 12,
+        usage: D3DDECLUSAGE_POSITION,
+        usage_index: 0,
+    }];
+    let mut streams = [BoundStreamInfo::default(); 16];
+    streams[0] = BoundStreamInfo {
+        bound: true,
+        vb_size: 80,
+        offset: 0,
+        stride: 32,
+    };
+    assert_eq!(
+        check_remix_v2_vertex_range(&elems, 0, &streams, 0, 3),
+        VertexRangeCheck::Pass
+    );
+    assert!(
+        !check_strict_ffp_blas_bounds(&elems, 0, 0b1, &streams, 0, 0, 2),
+        "Truncated last-vertex stride (96 > 80) must be rejected for direct FFP BLAS"
+    );
+    streams[0].vb_size = 96;
+    assert!(check_strict_ffp_blas_bounds(&elems, 0, 0b1, &streams, 0, 0, 2));
+    // Element offset + elem_size > stream.stride MUST be rejected!
+    let oob_stride_elems = [CheckedDeclElement {
+        stream: 0,
+        offset: 24,
+        elem_size: 12, // 24 + 12 = 36 > stride 32
+        usage: D3DDECLUSAGE_POSITION,
+        usage_index: 0,
+    }];
+    assert!(
+        !check_strict_ffp_blas_bounds(&oob_stride_elems, 0, 0b1, &streams, 0, 0, 0),
+        "Element extending beyond stream stride (24+12 > 32) must be rejected"
+    );
+    // Declared DrawIndexedPrimitive range validator:
+    // (BaseVertexIndex + MinVertexIndex + NumVertices) * stride <= vb_size
+    // (StartIndex + PrimitiveCount * 3) * index_size <= ib_size
+    assert!(check_declared_indexed_ffp_bounds(0b1, &streams, 0, 0, 3, 0, 1, 6, 2));
+    assert!(
+        !check_declared_indexed_ffp_bounds(0b1, &streams, 0, 0, 4, 0, 1, 6, 2),
+        "Declared NumVertices=4 (128 > 96) must be rejected"
+    );
+    assert!(
+        !check_declared_indexed_ffp_bounds(0b1, &streams, 0, 1, 3, 0, 1, 6, 2),
+        "Declared MinVertexIndex+NumVertices=4 (128 > 96) must be rejected"
+    );
+    assert!(
+        !check_declared_indexed_ffp_bounds(0b1, &streams, -1, 0, 3, 0, 1, 6, 2),
+        "Negative BaseVertexIndex must be rejected"
+    );
+    assert!(
+        !check_declared_indexed_ffp_bounds(0b1, &streams, 0, 0, 3, 3, 1, 6, 2),
+        "Declared StartIndex+PrimCount*3 (12 > 6) must be rejected"
+    );
+
+    // Misaligned stride / offset or negative effective vertex must also fail.
+    streams[0].stride = 30;
+    assert!(!check_strict_ffp_blas_bounds(&elems, 0, 0b1, &streams, 0, 0, 2));
+    streams[0].stride = 32;
+    streams[0].offset = 2;
+    assert!(!check_strict_ffp_blas_bounds(&elems, 0, 0b1, &streams, 0, 0, 1));
+    streams[0].offset = 0;
+    assert!(!check_strict_ffp_blas_bounds(&elems, 0, 0b1, &streams, -1, 0, 1));
+
+    // 3. PinnedBufferTracker (48-frame keep-alive pinning against merged BLAS / BLAS / DLFG UAF):
+    //    - Keeps both VB and IB alive for >= 48 frames after `last_static_ffp_frame` (updated on
+    //      every bypassed draw, not only on initial insert).
+    //    - Strictly forbids forced budget eviction of ANY entry younger than 48 frames.
+    //    - Tracks VB and IB counts, bytes, and releases separately.
+    //    - `drain_all()` releases 100% of tracked buffers for clean `Device::Reset()`.
+    use prototype_rtx::policy::buffer_keepalive_policy::{
+        PinnedBufferKind, GAME_BUFFER_MIN_EVICT_AGE_FRAMES, STATIC_FFP_BUFFER_KEEPALIVE_FRAMES,
+    };
+    assert_eq!(GAME_BUFFER_KEEPALIVE_FRAMES, 48);
+    assert_eq!(STATIC_FFP_BUFFER_KEEPALIVE_FRAMES, 48);
+    assert_eq!(GAME_BUFFER_MIN_EVICT_AGE_FRAMES, 48);
+
+    let mut tracker = PinnedBufferTracker::new(4, 1024, 512);
+    assert_eq!(
+        tracker.touch_typed(0x1000, PinnedBufferKind::VertexBuffer, 512, 10, true),
+        PinTouchOutcome::NewlyPinned { evicted: vec![] }
+    );
+    assert_eq!(
+        tracker.touch_typed(0x1000, PinnedBufferKind::VertexBuffer, 512, 10, true),
+        PinTouchOutcome::AlreadyPinned
+    );
+    assert_eq!(
+        tracker.touch_typed(0x2000, PinnedBufferKind::IndexBuffer, 512, 11, false),
+        PinTouchOutcome::NewlyPinned { evicted: vec![] }
+    );
+    // Upgrade 0x2000 IB to StaticFfpBypass on frame 15 -> updates last_static_ffp_frame to 15.
+    assert_eq!(
+        tracker.touch_typed(0x2000, PinnedBufferKind::IndexBuffer, 512, 15, true),
+        PinTouchOutcome::AlreadyPinned
+    );
+    assert_eq!(tracker.last_static_ffp_frame(0x1000), Some(10));
+    assert_eq!(tracker.last_static_ffp_frame(0x2000), Some(15));
+    let st0 = tracker.stats();
+    assert_eq!(st0.count, 2);
+    assert_eq!(st0.bytes, 1024);
+    assert_eq!(st0.vb_count, 1);
+    assert_eq!(st0.ib_count, 1);
+    assert_eq!(st0.static_ffp_vb_count, 1);
+    assert_eq!(st0.static_ffp_ib_count, 1);
+
+    // At frame 57, 0x1000 is age 47 (< 48) and 0x2000 is age 42 (< 48) -> MUST NOT force-evict!
+    assert_eq!(
+        tracker.touch_typed(0x3000, PinnedBufferKind::VertexBuffer, 512, 57, true),
+        PinTouchOutcome::Skipped
+    );
+    assert_eq!(tracker.stats().total_skipped_budget, 1);
+    assert_eq!(tracker.stats().total_evicted, 0);
+
+    // Even a smaller explicit collect_expired(delay=16) MUST respect the 48-frame StaticFfpBypass floor!
+    assert!(tracker.collect_expired(57, 16, 64).is_empty());
+
+    // At frame 58, 0x1000 is age 48 (>= 48) -> eligible for eviction so 0x3000 can pin; 0x2000 (age 43) stays alive!
+    assert_eq!(
+        tracker.touch_typed(0x3000, PinnedBufferKind::VertexBuffer, 512, 58, true),
+        PinTouchOutcome::NewlyPinned {
+            evicted: vec![0x1000]
+        }
+    );
+    assert_eq!(tracker.stats().total_evicted, 1);
+    assert_eq!(tracker.stats().vb_released, 1);
+    assert_eq!(tracker.stats().ib_released, 0);
+
+    // Re-touching 0x2000 IB on frame 60 refreshes last_static_ffp_frame -> 60 (must survive until 60+48=108!).
+    assert_eq!(
+        tracker.touch_typed(0x2000, PinnedBufferKind::IndexBuffer, 512, 60, true),
+        PinTouchOutcome::AlreadyPinned
+    );
+    assert_eq!(tracker.last_static_ffp_frame(0x2000), Some(60));
+    assert!(tracker.collect_expired(107, 48, 64).into_iter().all(|k| k != 0x2000));
+    // 0x3000 (last_static_ffp=58) expired at 106, so 0x2000 (last_static_ffp=60) expires at 108!
+    let expired_ib = tracker.collect_expired(108, GAME_BUFFER_KEEPALIVE_FRAMES, 64);
+    assert_eq!(expired_ib, vec![0x2000]);
+    assert_eq!(tracker.stats().ib_released, 1);
+    assert_eq!(tracker.stats().ib_count, 0);
+    assert_eq!(tracker.stats().vb_count, 0);
+
+    // `drain_all()` immediately flushes all remaining pins and accounts VB/IB releases.
+    assert_eq!(
+        tracker.touch_typed(0x4000, PinnedBufferKind::IndexBuffer, 256, 110, true),
+        PinTouchOutcome::NewlyPinned { evicted: vec![] }
+    );
+    let drained = tracker.drain_all();
+    assert_eq!(drained, vec![0x4000]);
+    assert_eq!(tracker.stats().count, 0);
+    assert_eq!(tracker.stats().bytes, 0);
+    assert_eq!(tracker.stats().ib_released, 2);
+}
+
+fn build_synthetic_pe32(
+    image_base: u32,
+    text_bytes: &[u8],
+    rdata_bytes: &[u8],
+    data_bytes: &[u8],
+    data_bss_extra: usize,
+) -> Vec<u8> {
+    let align_up = |v: usize, a: usize| (v + a - 1) & !(a - 1);
+    let headers_raw = 0x400usize;
+    let text_raw_off = headers_raw;
+    let text_raw_sz = align_up(text_bytes.len().max(1), 0x200);
+    let text_va = 0x1000usize;
+    let text_vsz = text_bytes.len().max(1);
+
+    let rdata_raw_off = text_raw_off + text_raw_sz;
+    let rdata_raw_sz = align_up(rdata_bytes.len().max(1), 0x200);
+    let rdata_va = align_up(text_va + text_vsz, 0x1000);
+    let rdata_vsz = rdata_bytes.len().max(1);
+
+    let data_raw_off = rdata_raw_off + rdata_raw_sz;
+    let data_raw_sz = align_up(data_bytes.len().max(1), 0x200);
+    let data_va = align_up(rdata_va + rdata_vsz, 0x1000);
+    let data_vsz = data_bytes.len().max(1) + data_bss_extra;
+
+    let size_of_image = align_up(data_va + data_vsz, 0x1000);
+    let total_raw = data_raw_off + data_raw_sz;
+    let mut img = vec![0u8; total_raw];
+
+    // DOS header
+    img[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes()); // "MZ"
+    let lfanew = 0x80usize;
+    img[0x3C..0x40].copy_from_slice(&(lfanew as u32).to_le_bytes());
+
+    // NT headers (PE\0\0 + COFF + OptionalHeader32)
+    img[lfanew..lfanew + 4].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+    img[lfanew + 4..lfanew + 6].copy_from_slice(&0x014Cu16.to_le_bytes()); // IMAGE_FILE_MACHINE_I386
+    img[lfanew + 6..lfanew + 8].copy_from_slice(&3u16.to_le_bytes()); // NumberOfSections
+    let opt_size = 0xE0usize;
+    img[lfanew + 20..lfanew + 22].copy_from_slice(&(opt_size as u16).to_le_bytes());
+
+    let opt = lfanew + 24;
+    img[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes()); // PE32 magic
+    img[opt + 28..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+    img[opt + 56..opt + 60].copy_from_slice(&(size_of_image as u32).to_le_bytes());
+
+    let write_section = |buf: &mut [u8],
+                         idx: usize,
+                         name: &[u8],
+                         vsz: usize,
+                         va: usize,
+                         rsz: usize,
+                         roff: usize,
+                         chars: u32| {
+        let o = opt + opt_size + idx * 40;
+        buf[o..o + name.len()].copy_from_slice(name);
+        buf[o + 8..o + 12].copy_from_slice(&(vsz as u32).to_le_bytes());
+        buf[o + 12..o + 16].copy_from_slice(&(va as u32).to_le_bytes());
+        buf[o + 16..o + 20].copy_from_slice(&(rsz as u32).to_le_bytes());
+        buf[o + 20..o + 24].copy_from_slice(&(roff as u32).to_le_bytes());
+        buf[o + 36..o + 40].copy_from_slice(&chars.to_le_bytes());
+    };
+    write_section(
+        &mut img,
+        0,
+        b".text",
+        text_vsz,
+        text_va,
+        text_raw_sz,
+        text_raw_off,
+        0x6000_0020,
+    );
+    write_section(
+        &mut img,
+        1,
+        b".rdata",
+        rdata_vsz,
+        rdata_va,
+        rdata_raw_sz,
+        rdata_raw_off,
+        0x4000_0040,
+    );
+    write_section(
+        &mut img,
+        2,
+        b".data",
+        data_vsz,
+        data_va,
+        data_raw_sz,
+        data_raw_off,
+        0xC000_0040,
+    );
+
+    img[text_raw_off..text_raw_off + text_bytes.len()].copy_from_slice(text_bytes);
+    img[rdata_raw_off..rdata_raw_off + rdata_bytes.len()].copy_from_slice(rdata_bytes);
+    img[data_raw_off..data_raw_off + data_bytes.len()].copy_from_slice(data_bytes);
+    img
+}
+
+#[test]
+fn v22_pe32_parser_aob_rel32_and_xref_scanner() {
+    use prototype_rtx::engine::identity::{
+        decode_rel32_branch, find_aob_all, find_aob_unique, find_e8_callers_in_text,
+        find_imm32_xrefs_in_text, find_rdata_cstr_unique, parse_pe32_sections_from_headers,
+        PeImageView, TextXref, TextXrefKind, UniqueMatch,
+    };
+
+    // 1. Construct synthetic PE32 image with .text, .rdata (strings + suffix + duplicate), and .data (+ .bss).
+    let image_base: u32 = 0x1000_0000;
+    let mut rdata = Vec::new();
+    rdata.extend_from_slice(b"prefix_uniqueTarget\0"); // suffix trap for "uniqueTarget\0"
+    let unique_str_off = rdata.len();
+    rdata.extend_from_slice(b"uniqueTarget\0");
+    rdata.extend_from_slice(b"dupStr\0");
+    rdata.extend_from_slice(b"dupStr\0");
+
+    // .text layout (VA = 0x1000):
+    //   +0x00: callee target (`55 8B EC C3`)
+    //   +0x10: `E8 <rel32 -> +0x00>` (negative rel32 CALL)
+    //   +0x20: `E9 <rel32 -> +0x40>` (positive rel32 JMP)
+    //   +0x30: `68 <unique_str_va>` (`push imm32` xref)
+    //   +0x38: `BA <unique_str_va>` (`mov edx, imm32` xref, reg index 2)
+    //   +0x40: `E8 <rel32 -> +0x00>` (second caller of +0x00)
+    //   +0x50: `E8 <rel32 out of .text>` (invalid target beyond .text)
+    let mut text = vec![0x90u8; 0x80];
+    text[0x00..0x04].copy_from_slice(&[0x55, 0x8B, 0xEC, 0xC3]);
+
+    let rel_neg = (0x1000i64 - (0x1010i64 + 5)) as i32;
+    text[0x10] = 0xE8;
+    text[0x11..0x15].copy_from_slice(&rel_neg.to_le_bytes());
+
+    let rel_pos = (0x1040i64 - (0x1020i64 + 5)) as i32;
+    text[0x20] = 0xE9;
+    text[0x21..0x25].copy_from_slice(&rel_pos.to_le_bytes());
+
+    // `.rdata` will be placed at VA 0x2000 because `.text` fits in 1 page (0x1000..0x1080).
+    let unique_str_va = image_base + 0x2000 + unique_str_off as u32;
+    text[0x30] = 0x68;
+    text[0x31..0x35].copy_from_slice(&unique_str_va.to_le_bytes());
+    text[0x38] = 0xBA; // mov edx, imm32
+    text[0x39..0x3D].copy_from_slice(&unique_str_va.to_le_bytes());
+
+    let rel_neg_2 = (0x1000i64 - (0x1040i64 + 5)) as i32;
+    text[0x40] = 0xE8;
+    text[0x41..0x45].copy_from_slice(&rel_neg_2.to_le_bytes());
+
+    let rel_oob = 0x0001_0000i32;
+    text[0x50] = 0xE8;
+    text[0x51..0x55].copy_from_slice(&rel_oob.to_le_bytes());
+
+    let data = b"rtti_payload\0";
+    let pe = build_synthetic_pe32(image_base, &text, &rdata, data, 0x2000);
+
+    // 2. PE32 section parser validation & negative cases.
+    let info = parse_pe32_sections_from_headers(&pe).expect("Valid synthetic PE32 must parse");
+    assert_eq!(info.image_base, image_base);
+    assert_eq!(info.text.virtual_address, 0x1000);
+    assert_eq!(info.text.virtual_size, text.len());
+    assert_eq!(info.rdata.virtual_address, 0x2000);
+    assert_eq!(info.rdata.virtual_size, rdata.len());
+    let data_sec = info.data.expect(".data section must be parsed");
+    assert_eq!(data_sec.virtual_address, 0x3000);
+    assert_eq!(data_sec.virtual_size, data.len() + 0x2000);
+
+    let mut bad_dos = pe.clone();
+    bad_dos[0] = 0;
+    assert!(parse_pe32_sections_from_headers(&bad_dos).is_none());
+    let mut bad_nt = pe.clone();
+    bad_nt[0x80] = 0;
+    assert!(parse_pe32_sections_from_headers(&bad_nt).is_none());
+    let mut bad_machine = pe.clone();
+    bad_machine[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64 rejected
+    assert!(parse_pe32_sections_from_headers(&bad_machine).is_none());
+    let mut bad_magic = pe.clone();
+    bad_magic[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+ rejected
+    assert!(parse_pe32_sections_from_headers(&bad_magic).is_none());
+    assert!(parse_pe32_sections_from_headers(&pe[..0x20]).is_none());
+
+    // 3. PeImageView slicing + .data .bss RVA awareness.
+    let view = PeImageView::from_raw_pe_file(&pe).expect("PeImageView::from_raw_pe_file must succeed");
+    assert_eq!(view.text, text.as_slice());
+    assert_eq!(view.rdata, rdata.as_slice());
+    assert_eq!(view.data.len(), data_sec.raw_size.min(data_sec.virtual_size));
+    assert_eq!(&view.data[..data.len()], data);
+    assert!(view.in_data(0x3000 + data.len() + 0x100)); // .bss tail RVA still recognized in .data
+    assert!(!view.in_data(0x3000 + data_sec.virtual_size));
+
+    // 4. Masked AoB search (unique, wildcard, not found, ambiguous rejection).
+    let buf = [
+        0x55, 0x8B, 0xEC, 0xB8, 0x11, 0x22, 0x33, 0x44, 0xC3, // offset 0
+        0x90, 0x55, 0x8B, 0xEC, 0xB8, 0xAA, 0xBB, 0xCC, 0xDD, 0xC3, // offset 10
+    ];
+    let pat_ambig = [
+        Some(0x55),
+        Some(0x8B),
+        Some(0xEC),
+        Some(0xB8),
+        None,
+        None,
+        None,
+        None,
+        Some(0xC3),
+    ];
+    assert_eq!(find_aob_all(&buf, &pat_ambig), vec![0, 10]);
+    assert_eq!(find_aob_unique(&buf, &pat_ambig), UniqueMatch::Ambiguous(2));
+
+    let pat_unique = [Some(0xB8), Some(0xAA), None, None, Some(0xDD), Some(0xC3)];
+    assert_eq!(find_aob_unique(&buf, &pat_unique), UniqueMatch::Found(13));
+    assert_eq!(
+        find_aob_unique(&buf, &[Some(0xCC), Some(0xCC)]),
+        UniqueMatch::NotFound
+    );
+    assert_eq!(find_aob_unique(&buf, &[None, None]), UniqueMatch::NotFound);
+
+    // 5. E8/E9 rel32 decoding + .text bounds checking.
+    assert_eq!(decode_rel32_branch(view.text, view.text_va(), 0x1010), Some((0xE8, 0x1000)));
+    assert_eq!(decode_rel32_branch(view.text, view.text_va(), 0x1020), Some((0xE9, 0x1040)));
+    assert_eq!(decode_rel32_branch(view.text, view.text_va(), 0x1000), None); // not E8/E9
+    assert_eq!(decode_rel32_branch(view.text, view.text_va(), 0x1050), None); // target escapes .text
+    assert_eq!(decode_rel32_branch(view.text, view.text_va(), 0x0FFC), None); // below text_va
+
+    // 6. .rdata unique C-string finder (ignoring suffixes & rejecting duplicates) + .text xrefs + callers.
+    assert_eq!(
+        find_rdata_cstr_unique(&view, b"uniqueTarget\0"),
+        UniqueMatch::Found(0x2000 + unique_str_off)
+    );
+    assert_eq!(
+        find_rdata_cstr_unique(&view, b"dupStr\0"),
+        UniqueMatch::Ambiguous(2)
+    );
+    assert_eq!(
+        find_rdata_cstr_unique(&view, b"nonExistent\0"),
+        UniqueMatch::NotFound
+    );
+
+    let xrefs = find_imm32_xrefs_in_text(view.text, view.text_va(), unique_str_va);
+    assert_eq!(
+        xrefs,
+        vec![
+            TextXref {
+                instr_rva: 0x1030,
+                kind: TextXrefKind::PushImm32,
+            },
+            TextXref {
+                instr_rva: 0x1038,
+                kind: TextXrefKind::MovRegImm32(2),
+            },
+        ]
+    );
+    assert_eq!(
+        find_e8_callers_in_text(view.text, view.text_va(), 0x1000),
+        vec![0x1010, 0x1040]
+    );
+}
+
+#[test]
+fn v22_signature_scan_matches_reference_engine_dll() {
+    use prototype_rtx::engine::identity::{
+        scan_engine_pe_image, LightsOffsets, MainViewOffsets, PeImageView, VisibilityOffsets,
+    };
+
+    let dll_path = std::path::Path::new(r"E:\Prototype (2009)\Prototype\prototypeenginef.dll");
+    if !dll_path.exists() {
+        return;
+    }
+
+    let mut raw = std::fs::read(dll_path).expect("Read reference prototypeenginef.dll");
+    let view = PeImageView::from_raw_pe_file(&raw).expect("Parse reference PE32 image");
+    let res = scan_engine_pe_image(&view);
+
+    assert_eq!(res.main_view_status, "ok");
+    assert_eq!(res.visibility_status, "ok");
+    assert_eq!(res.lights_status, "ok");
+
+    assert_eq!(
+        res.main_view,
+        Some(MainViewOffsets {
+            main_view_rva: ENGINE_LAYOUT_D331.main_view_rva,
+            main_renderer_call_rva: ENGINE_LAYOUT_D331.main_renderer_call_rva,
+        })
+    );
+    assert_eq!(
+        res.visibility,
+        Some(VisibilityOffsets {
+            main_renderer_call_rva: ENGINE_LAYOUT_D331.main_renderer_call_rva,
+            visibility_rva: ENGINE_LAYOUT_D331.visibility_rva,
+            occlusion_rva: ENGINE_LAYOUT_D331.occlusion_rva,
+            sphere_rva: ENGINE_LAYOUT_D331.sphere_rva,
+            prep_call_a_rva: ENGINE_LAYOUT_D331.prep_call_a_rva,
+            prep_call_b_rva: ENGINE_LAYOUT_D331.prep_call_b_rva,
+            create_rva: ENGINE_LAYOUT_D331.create_rva,
+            renderer_call_a_rva: ENGINE_LAYOUT_D331.renderer_call_a_rva,
+            renderer_call_b_rva: ENGINE_LAYOUT_D331.renderer_call_b_rva,
+            combined_rva: ENGINE_LAYOUT_D331.combined_rva,
+        })
+    );
+    assert_eq!(
+        res.lights,
+        Some(LightsOffsets {
+            collect_frame_lights_rva: ENGINE_LAYOUT_D331.collect_frame_lights_rva,
+        })
+    );
+
+    // Fallback & isolation verification on mutated copies (zero hardcoded RVA fallback needed):
+    let text_file_delta = view.info.text.raw_offset - view.info.text.virtual_address;
+    let rdata_raw_off = view.info.rdata.raw_offset;
+    let rdata_raw_end = rdata_raw_off + view.info.rdata.virtual_size.min(view.info.rdata.raw_size);
+
+    // 1. Mutate CollectFrameLights stack-frame size (`0x201C` -> `0x2040`) so primary AoB misses
+    //    and RTTI TypeDescriptor fallback must recover the exact same `collect_frame_lights_rva`.
+    let lights_raw = ENGINE_LAYOUT_D331.collect_frame_lights_rva + text_file_delta;
+    assert_eq!(raw[lights_raw + 1], 0x1C);
+    raw[lights_raw + 1] = 0x40;
+
+    // 2. Mutate `push esi` (0x56) -> `push edi` (0x57) in `sphere_rva` so SPHERE_AOB_PRIMARY misses
+    //    and register-agnostic SPHERE_AOB_RELAXED must recover the exact same `sphere_rva`.
+    let sphere_raw = ENGINE_LAYOUT_D331.sphere_rva + text_file_delta;
+    assert_eq!(raw[sphere_raw + 3], 0x56);
+    raw[sphere_raw + 3] = 0x57;
+
+    {
+        let mutated_view = PeImageView::from_raw_pe_file(&raw).expect("Reparse mutated PE32");
+        let mutated_res = scan_engine_pe_image(&mutated_view);
+        assert_eq!(mutated_res.lights, res.lights, "RTTI fallback must recover CollectFrameLights");
+        assert_eq!(
+            mutated_res.visibility, res.visibility,
+            "Relaxed sphere AoB fallback must recover full visibility layout"
+        );
+        assert_eq!(mutated_res.main_view, res.main_view);
+    }
+
+    // 3. Erase `"pure3dVisibilityTest"` in `.rdata` -> ONLY `visibility` must fail (`task_str_missing`),
+    //    while standalone `main_view` AoB fallback and RTTI `lights` stay 100% operational!
+    let needle = b"pure3dVisibilityTest\0";
+    let str_pos = raw[rdata_raw_off..rdata_raw_end]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("pure3dVisibilityTest string must exist in .rdata");
+    for b in &mut raw[rdata_raw_off + str_pos..rdata_raw_off + str_pos + needle.len() - 1] {
+        *b = b'X';
+    }
+    {
+        let isolated_view = PeImageView::from_raw_pe_file(&raw).expect("Reparse isolated PE32");
+        let iso = scan_engine_pe_image(&isolated_view);
+        assert!(iso.visibility.is_none());
+        assert_eq!(iso.visibility_status, "task_str_missing");
+        assert_eq!(
+            iso.main_view, res.main_view,
+            "MainView standalone fallback must survive culling task-string removal"
+        );
+        assert_eq!(
+            iso.lights, res.lights,
+            "Lights resolver must remain isolated from culling failure"
+        );
+    }
 }

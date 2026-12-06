@@ -4,8 +4,9 @@
 
 use crate::engine::identity::{identify_remix_bridge, ptr_in_module, RemixBridgeIdentity};
 use crate::ffi::remix_api::{
-    PfnInitializeLibrary, RemixApiCameraInfo, RemixApiCapabilities, RemixApiColorGradeEXT,
-    RemixApiExtensions, RemixApiInitializeLibraryInfo, RemixApiInterface, RemixApiLightHandle,
+    format_config_value_for_runtime, PfnInitializeLibraryRaw, RemixApiCameraInfo,
+    RemixApiCapabilities, RemixApiColorGradeEXT, RemixApiExtensions,
+    RemixApiInitializeLibraryInfo, RemixApiInterface, RemixApiInterfaceRaw, RemixApiLightHandle,
     RemixApiLightInfo, REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION, REMIXAPI_ERROR_CODE_SUCCESS,
     REMIXAPI_STRUCT_TYPE_INITIALIZE_LIBRARY_INFO, REMIXAPI_VERSION_1_0_0,
     REMIXAPI_VERSION_LEGACY_0_1000_0,
@@ -84,6 +85,9 @@ static CONFIG: SrwLock<RemixApiConfig> = SrwLock::new(RemixApiConfig {
     lights_suppress_native_point_pass: true,
     lights_split_vehicle_headlights: true,
     lights_vehicle_headlight_half_spacing: 0.72,
+    lights_filter_road_fill: true,
+    lights_road_fill_min_range: 25.0,
+    lights_road_fill_max_saturation: 0.60,
     point_light_radius_scale: 1.0,
     spot_light_radius_scale: 1.0,
     point_light_color_scale: [1.0, 1.0, 1.0],
@@ -311,26 +315,26 @@ pub fn ensure_connected() -> bool {
     let Some(proc_fn) = proc else {
         return false;
     };
-    let initialize: PfnInitializeLibrary = unsafe { std::mem::transmute(proc_fn) };
+    let initialize: PfnInitializeLibraryRaw = unsafe { std::mem::transmute(proc_fn) };
 
     let versions: &[u64] = match st.bridge_identity {
-        RemixBridgeIdentity::VerifiedV1 => {
+        RemixBridgeIdentity::VerifiedV1 | RemixBridgeIdentity::VerifiedGta4Fork => {
             &[REMIXAPI_VERSION_LEGACY_0_1000_0, REMIXAPI_VERSION_1_0_0]
         }
         _ => &[REMIXAPI_VERSION_1_0_0, REMIXAPI_VERSION_LEGACY_0_1000_0],
     };
 
-    let mut api = RemixApiInterface::default();
+    let mut raw = RemixApiInterfaceRaw::default();
     let mut status = REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION;
     let mut chosen_version = 0u64;
     for &ver in versions {
-        api = RemixApiInterface::default();
+        raw = RemixApiInterfaceRaw::default();
         let info = RemixApiInitializeLibraryInfo {
             s_type: REMIXAPI_STRUCT_TYPE_INITIALIZE_LIBRARY_INFO,
             p_next: std::ptr::null_mut(),
             version: ver,
         };
-        status = unsafe { initialize(&info, &mut api) };
+        status = unsafe { initialize(&info, &mut raw) };
         if status == REMIXAPI_ERROR_CODE_SUCCESS {
             chosen_version = ver;
             break;
@@ -339,6 +343,8 @@ pub fn ensure_connected() -> bool {
             break;
         }
     }
+    let api = raw.to_interface();
+    let has_gta4_retained_slots = raw.has_gta4_retained_slots();
 
     let Some(set_cfg) = api.set_config_variable else {
         log_msg!(
@@ -367,18 +373,27 @@ pub fn ensure_connected() -> bool {
     }
 
     let ext = unsafe { RemixApiExtensions::probe(bridge) };
-    let caps = RemixApiCapabilities::from_probed(&api, &ext, st.bridge_identity, chosen_version);
+    let caps = RemixApiCapabilities::from_probed_with_raw_slots(
+        &api,
+        &ext,
+        st.bridge_identity,
+        chosen_version,
+        has_gta4_retained_slots,
+    );
     st.interface = api;
     st.extensions = ext;
     st.capabilities = caps;
     st.negotiated_version = chosen_version;
 
     log_msg!(
-        "[V57-REMIX-API] Connected api={}.{}.{} bridge={:?} setConfig=1 createLight={} drawInstance={} setGameValue={} retained={} colorGrade={} memPressure={}\n",
+        "[V57-REMIX-API] Connected api={}.{}.{} bridge={:?} gta4Fork={} userLayerPrefix={} rawRetainedSlots={} setConfig=1 createLight={} drawInstance={} setGameValue={} retained={} colorGrade={} memPressure={}\n",
         caps.api_major,
         caps.api_minor,
         caps.api_patch,
         st.bridge_identity,
+        caps.is_gta4_fork as i32,
+        caps.needs_user_layer_prefix as i32,
+        has_gta4_retained_slots as i32,
         caps.create_light as i32,
         caps.draw_instance as i32,
         caps.set_game_value as i32,
@@ -387,7 +402,9 @@ pub fn ensure_connected() -> bool {
         caps.mem_pressure as i32
     );
     log_msg!(
-        "[V58-REMIX-API] ABI audit: setupCamera={} cameraCutExt={} updateLightReal={} hostSettings={} retained={} colorGrade={} setGameValue={} memPressure={} vramCompaction={} (32-bit bridge fallback active for absent exports)\n",
+        "[V58-REMIX-API] ABI audit: gta4Fork={} userLayerPrefix={} setupCamera={} cameraCutExt={} updateLightReal={} hostSettings={} retained={} colorGrade={} setGameValue={} memPressure={} vramCompaction={} (32-bit bridge fallback active for absent exports)\n",
+        caps.is_gta4_fork as i32,
+        caps.needs_user_layer_prefix as i32,
         caps.setup_camera as i32,
         caps.camera_cut_ext as i32,
         caps.update_light_definition_real as i32,
@@ -403,9 +420,14 @@ pub fn ensure_connected() -> bool {
 
 pub fn set_config_variable(key: &str, value: &str) -> bool {
     let _timer = ApiCpuTimer::start();
-    let f = {
+    let (f, needs_user_prefix) = {
         let guard = CLIENT.read();
-        guard.as_ref().and_then(|st| st.interface.set_config_variable)
+        guard.as_ref().map_or((None, false), |st| {
+            (
+                st.interface.set_config_variable,
+                st.capabilities.needs_user_layer_prefix,
+            )
+        })
     };
     let Some(set_cfg) = f else {
         return false;
@@ -413,7 +435,8 @@ pub fn set_config_variable(key: &str, value: &str) -> bool {
     let Ok(c_key) = CString::new(key) else {
         return false;
     };
-    let Ok(c_val) = CString::new(value) else {
+    let formatted_val = format_config_value_for_runtime(value, needs_user_prefix);
+    let Ok(c_val) = CString::new(formatted_val.as_ref()) else {
         return false;
     };
     let status = unsafe { set_cfg(c_key.as_ptr(), c_val.as_ptr()) };
@@ -423,7 +446,12 @@ pub fn set_config_variable(key: &str, value: &str) -> bool {
             let n = st.set_config_failures;
             st.set_config_failures += 1;
             if n < 8 {
-                log_msg!("[V58-REMIX-API] SetConfigVariable failed key={} status={}\n", key, status);
+                log_msg!(
+                    "[V58-REMIX-API] SetConfigVariable failed key={} layer={} status={}\n",
+                    key,
+                    if needs_user_prefix { "user_prefix" } else { "default" },
+                    status
+                );
             }
         }
         return false;
@@ -631,11 +659,13 @@ pub fn report_remix_api_telemetry() {
     let atmo_updates = TELEMETRY_ATMO_UPDATES.swap(0, Ordering::Relaxed);
 
     log_msg!(
-        "[V58-REMIX-API] connected={} api={}.{}.{} caps(retained={} camera={} cameraCutExt={} hostSettings={} atmosphere={} memPressure={}) switches(cam={} cut={} lights={} atmo={}) lights(engineRaw={} point={} spot={} cached={} created={} destroyed={} rear360={} suppressedAdd={}) cameraCuts={} atmoDirtyUpdates={} apiCpuMsPerFrame={:.3}\n",
+        "[V58-REMIX-API] connected={} api={}.{}.{} gta4Fork={} userPrefix={} caps(retained={} camera={} cameraCutExt={} hostSettings={} atmosphere={} memPressure={}) switches(cam={} cut={} lights={} atmo={}) lights(engineRaw={} point={} spot={} cached={} created={} destroyed={} rear360={} suppressedAdd={}) cameraCuts={} atmoDirtyUpdates={} apiCpuMsPerFrame={:.3}\n",
         caps.connected as i32,
         caps.api_major,
         caps.api_minor,
         caps.api_patch,
+        caps.is_gta4_fork as i32,
+        caps.needs_user_layer_prefix as i32,
         caps.retained as i32,
         caps.setup_camera as i32,
         caps.camera_cut_ext as i32,

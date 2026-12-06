@@ -1,5 +1,6 @@
 use crate::bridge::vram_guard::{
-    defer_com_release, select_lru_evict_slot, DEFAULT_RETIRE_DELAY_FRAMES,
+    defer_com_release, is_transition_cooldown_active, select_lru_evict_slot,
+    try_acquire_heavy_texture_budget, DEFAULT_RETIRE_DELAY_FRAMES,
 };
 use crate::ffi::d3d9::{
     com_add_ref, com_release, dev_create_texture, dev_create_vertex_declaration,
@@ -338,7 +339,7 @@ impl DeclCacheEntry {
 // and 13 ms CPU baking spikes.
 pub const FACADE_CACHE_SIZE: usize = 64;
 const FACADE_BUCKETS: usize = 256;
-const MAX_BUILDS_PER_FRAME: u32 = 2;
+const MAX_BUILDS_PER_FRAME: u32 = 1;
 const MIN_EVICT_AGE_FRAMES: u32 = DEFAULT_RETIRE_DELAY_FRAMES;
 const RECHECK_INTERVAL_MS: DWORD = 60_000;
 const FACADE_ENTRY_EST_BYTES: u64 = ((SIDE as u64) * (SIDE as u64) * 4 * 4) / 3;
@@ -633,9 +634,12 @@ unsafe fn find_or_build_mask(
         state.worked_frame = frame;
         state.builds_this_frame = 0;
     }
-    if same.is_none() && state.builds_this_frame >= MAX_BUILDS_PER_FRAME {
+    if same.is_none() && (state.builds_this_frame >= MAX_BUILDS_PER_FRAME || is_transition_cooldown_active()) {
         state.miss += 1;
         return None;
+    }
+    if same.is_some() && is_transition_cooldown_active() {
+        return same;
     }
     let slot_idx = if let Some(idx) = same {
         idx
@@ -688,7 +692,9 @@ unsafe fn find_or_build_mask(
             e.used = frame;
             return Some(idx);
         }
-        if state.builds_this_frame >= MAX_BUILDS_PER_FRAME {
+        if state.builds_this_frame >= MAX_BUILDS_PER_FRAME
+            || !try_acquire_heavy_texture_budget(frame)
+        {
             state.miss += 1;
             return Some(idx);
         }
@@ -698,6 +704,9 @@ unsafe fn find_or_build_mask(
             state.cache[idx].used = frame;
             return Some(idx);
         }
+    } else if !try_acquire_heavy_texture_budget(frame) {
+        state.miss += 1;
+        return None;
     }
     state.builds_this_frame += 1;
 

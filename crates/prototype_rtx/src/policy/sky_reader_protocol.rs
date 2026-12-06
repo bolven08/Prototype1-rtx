@@ -26,6 +26,16 @@ pub struct SkyReaderSnapshot {
 pub const SKY_READER_MAGIC: u32 = 0x1953_5950;
 
 #[inline]
+pub fn is_sky_mode_fresh(status: u32, age: u32) -> bool {
+    status == 1 && age <= 1500
+}
+
+#[inline]
 pub fn is_original_sky(status: u32, mode: i32, age: u32) -> bool {
-    status == 1 && mode == 0 && age <= 1500
+    is_sky_mode_fresh(status, age) && mode == 0
+}
+
+#[inline]
+pub fn is_numos_sky(status: u32, mode: i32, age: u32) -> bool {
+    is_sky_mode_fresh(status, age) && mode > 0
 }

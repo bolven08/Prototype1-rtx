@@ -2,17 +2,21 @@
 // Pure string transformation (no Win32 / filesystem dependency) so full INI round-trip
 // save/load can be verified deterministically in unit tests.
 
+use crate::bridge::sun_bridge::SunConfig;
 use crate::policy::particles_policy::ParticlesConfig;
 use crate::policy::remix_api_policy::RemixApiConfig;
 use crate::policy::static_ffp_policy::format_vs_hash_list;
 use crate::policy::visibility_policy::Smart360Config;
+use crate::street_lamps::{format_street_lamps_ini_sections, StreetLampsConfig};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct IniSettingsBundle {
     pub visibility_mode: i32,
     pub smart360: Smart360Config,
+    pub sun: SunConfig,
     pub particles: ParticlesConfig,
     pub remix_api: RemixApiConfig,
+    pub street_lamps: StreetLampsConfig,
     pub route_facade_glow: bool,
     pub route_window_glow: bool,
     pub fix_vertex_buffer_range: bool,
@@ -24,8 +28,10 @@ impl Default for IniSettingsBundle {
         Self {
             visibility_mode: 0,
             smart360: Smart360Config::default(),
+            sun: SunConfig::default(),
             particles: ParticlesConfig::default(),
             remix_api: RemixApiConfig::default(),
+            street_lamps: StreetLampsConfig::default(),
             route_facade_glow: true,
             route_window_glow: true,
             fix_vertex_buffer_range: true,
@@ -47,15 +53,17 @@ fn rgb_str(rgb: [f32; 3]) -> String {
 }
 
 /// Updates existing `prototype_rtx.ini` text in-place while preserving ALL user comments,
-/// `[PS_*]` per-shader overrides, `[Sun]`, `[Textures]`, `[Diagnostics]`, and unknown keys.
+/// `[PS_*]` per-shader overrides, `[Textures]`, `[Diagnostics]`, and unknown keys.
 pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
     let s360 = bundle.smart360.sanitized();
+    let sun = bundle.sun.sanitized();
     let part = bundle.particles.sanitized();
     let api = bundle.remix_api.sanitized();
+    let (sl_global, sl_profiles) = format_street_lamps_ini_sections(&bundle.street_lamps);
 
-    let sections: Vec<(&str, Vec<(&str, String)>)> = vec![
+    let mut sections: Vec<(String, Vec<(&str, String)>)> = vec![
         (
-            "Compatibility",
+            String::from("Compatibility"),
             vec![
                 ("RouteWindowGlow", b01(bundle.route_window_glow).to_owned()),
                 ("RouteFacadeGlow", b01(bundle.route_facade_glow).to_owned()),
@@ -66,18 +74,18 @@ pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
             ],
         ),
         (
-            "Performance",
+            String::from("Performance"),
             vec![(
                 "ThrottleQueryGetData",
                 b01(bundle.throttle_query_get_data).to_owned(),
             )],
         ),
         (
-            "Visibility",
+            String::from("Visibility"),
             vec![("Mode", bundle.visibility_mode.clamp(0, 4).to_string())],
         ),
         (
-            "Smart360",
+            String::from("Smart360"),
             vec![
                 ("Smart360Enabled", b01(s360.enabled).to_owned()),
                 (
@@ -121,16 +129,23 @@ pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
                     "Smart360PreserveEmissives",
                     b01(s360.preserve_emissives).to_owned(),
                 ),
-                (
-                    "Smart360ArchitectureLOD",
-                    b01(s360.architecture_lod).to_owned(),
-                ),
+                ("Smart360ArchitectureLOD", b01(s360.architecture_lod).to_owned()),
                 ("Smart360EmissiveLOD", b01(s360.emissive_lod).to_owned()),
                 ("Smart360Diagnostics", b01(s360.diagnostics).to_owned()),
             ],
         ),
         (
-            "Particles",
+            String::from("Sun"),
+            vec![
+                ("Enabled", b01(sun.enabled).to_owned()),
+                ("SyncNumos", b01(sun.sync_numos).to_owned()),
+                ("EnableFallbackLight", b01(sun.enable_fallback).to_owned()),
+                ("RadianceScale", f2(sun.radiance_scale)),
+                ("NumosSunIntensityScale", f2(sun.numos_intensity_scale)),
+            ],
+        ),
+        (
+            String::from("Particles"),
             vec![
                 ("DisableSmoke", b01(part.disable_smoke).to_owned()),
                 ("DisableFire", b01(part.disable_fire).to_owned()),
@@ -150,7 +165,7 @@ pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
             ],
         ),
         (
-            "RemixApi",
+            String::from("RemixApi"),
             vec![
                 ("ApiCameraEnabled", b01(api.api_camera_enabled).to_owned()),
                 (
@@ -209,6 +224,18 @@ pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
                     "ApiLightsVehicleHeadlightHalfSpacing",
                     f2(api.lights_vehicle_headlight_half_spacing),
                 ),
+                (
+                    "ApiLightsFilterRoadFill",
+                    b01(api.lights_filter_road_fill).to_owned(),
+                ),
+                (
+                    "ApiLightsRoadFillMinRange",
+                    f2(api.lights_road_fill_min_range),
+                ),
+                (
+                    "ApiLightsRoadFillMaxSaturation",
+                    f2(api.lights_road_fill_max_saturation),
+                ),
                 ("ApiPointLightRadiusScale", f2(api.point_light_radius_scale)),
                 ("ApiSpotLightRadiusScale", f2(api.spot_light_radius_scale)),
                 ("ApiPointLightColorScale", rgb_str(api.point_light_color_scale)),
@@ -248,7 +275,12 @@ pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
                 ),
             ],
         ),
+        (String::from("StreetLamps"), sl_global),
     ];
+
+    for (sec_name, kvs) in sl_profiles {
+        sections.push((sec_name, kvs));
+    }
 
     let mut written: Vec<Vec<bool>> = sections
         .iter()
@@ -258,11 +290,12 @@ pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut current_sec: Option<usize> = None;
+    let mut skipping_deleted_lamp_sec = false;
 
     let flush_missing_in_section = |sec_idx: usize,
                                     out: &mut Vec<String>,
                                     written: &mut [Vec<bool>],
-                                    sections: &[(&str, Vec<(&str, String)>)]| {
+                                    sections: &[(String, Vec<(&str, String)>)]| {
         for (ki, (k, v)) in sections[sec_idx].1.iter().enumerate() {
             if !written[sec_idx][ki] {
                 out.push(format!("{k}={v}"));
@@ -278,13 +311,26 @@ pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
                 flush_missing_in_section(prev, &mut out_lines, &mut written, &sections);
             }
             let sec_name = trimmed[1..trimmed.len() - 1].trim();
+            let is_lamp_profile_sec =
+                sec_name.len() > 11 && sec_name[..11].eq_ignore_ascii_case("StreetLamp.");
             current_sec = sections
                 .iter()
                 .position(|(name, _)| name.eq_ignore_ascii_case(sec_name));
             if let Some(si) = current_sec {
                 section_seen[si] = true;
+                skipping_deleted_lamp_sec = false;
+                out_lines.push(raw_line.to_owned());
+            } else if is_lamp_profile_sec {
+                // Drop stale `[StreetLamp.N]` sections removed by the user in the profile editor.
+                skipping_deleted_lamp_sec = true;
+            } else {
+                skipping_deleted_lamp_sec = false;
+                out_lines.push(raw_line.to_owned());
             }
-            out_lines.push(raw_line.to_owned());
+            continue;
+        }
+
+        if skipping_deleted_lamp_sec {
             continue;
         }
 

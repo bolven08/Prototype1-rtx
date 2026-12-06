@@ -1,5 +1,5 @@
 use crate::bridge::sun_bridge::current_sun_pose;
-use crate::engine::identity::resolve_engine_layout;
+use crate::engine::identity::resolve_engine_identity;
 use crate::ffi::minhook::{MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_RemoveHook, MH_OK};
 use crate::ffi::seh::{
     proto_hook_create_combined_visibility, proto_hook_create_visibility,
@@ -1328,37 +1328,41 @@ pub fn install_engine_visibility_hooks(engine: HMODULE) {
     if engine.is_null() || INSTALLED.load(Ordering::Relaxed) {
         return;
     }
-    let Some(layout) = resolve_engine_layout(engine) else {
-        log_msg!("[V24-CULL] Unsupported engine SHA256; native culling unchanged\n");
+    let identity = resolve_engine_identity(engine);
+    let Some(vis) = identity.visibility else {
+        log_msg!(
+            "[V24-CULL] Engine visibility offsets unavailable (mode={} reason={}); native culling unchanged\n",
+            identity.mode.as_str(),
+            identity.visibility_status
+        );
         return;
     };
 
     let base = engine as *const u8;
     unsafe {
-        let a = base.add(layout.visibility_rva) as *mut c_void;
-        let b = base.add(layout.occlusion_rva) as *mut c_void;
-        let c = base.add(layout.sphere_rva) as *mut c_void;
-        let d = base.add(layout.create_rva) as *mut c_void;
-        let e = base.add(layout.combined_rva) as *mut c_void;
+        let a = base.add(vis.visibility_rva) as *mut c_void;
+        let b = base.add(vis.occlusion_rva) as *mut c_void;
+        let c = base.add(vis.sphere_rva) as *mut c_void;
+        let d = base.add(vis.create_rva) as *mut c_void;
+        let e = base.add(vis.combined_rva) as *mut c_void;
 
-        let check = |ptr: *const u8, expected: &[u8]| {
-            std::slice::from_raw_parts(ptr, expected.len()) == expected
+        // Live structural cross-check: verify all 5 patched call sites are `E8 rel32` calls
+        // targeting the exact hook destinations (`sphere`, `create`, `combined`).
+        let verify_call_target = |call_rva: usize, expected_target_rva: usize| -> bool {
+            let p = base.add(call_rva);
+            if *p != 0xE8 {
+                return false;
+            }
+            let rel = i32::from_le_bytes([*p.add(1), *p.add(2), *p.add(3), *p.add(4)]) as i64;
+            (call_rva as i64) + 5 + rel == expected_target_rva as i64
         };
-        if !check(a as *const u8, &layout.visibility_bytes)
-            || !check(b as *const u8, &layout.occlusion_bytes)
-            || !check(c as *const u8, &layout.sphere_bytes)
-            || !check(base.add(layout.prep_call_a_rva), &layout.prep_call_a_bytes)
-            || !check(base.add(layout.prep_call_b_rva), &layout.prep_call_b_bytes)
-            || !check(d as *const u8, &layout.create_bytes)
-            || !check(base.add(layout.renderer_call_a_rva), &layout.renderer_call_a_bytes)
-            || !check(base.add(layout.renderer_call_b_rva), &layout.renderer_call_b_bytes)
-            || !check(e as *const u8, &layout.combined_bytes)
-            || !check(
-                base.add(layout.main_renderer_call_rva),
-                &layout.main_renderer_call_bytes,
-            )
+        if !verify_call_target(vis.prep_call_a_rva, vis.sphere_rva)
+            || !verify_call_target(vis.prep_call_b_rva, vis.sphere_rva)
+            || !verify_call_target(vis.renderer_call_a_rva, vis.create_rva)
+            || !verify_call_target(vis.renderer_call_b_rva, vis.create_rva)
+            || !verify_call_target(vis.main_renderer_call_rva, vis.combined_rva)
         {
-            log_msg!("[V24-CULL] Entry signature mismatch; disabled\n");
+            log_msg!("[V24-CULL] Call-target structural verification failed; disabled\n");
             return;
         }
 
@@ -1407,18 +1411,18 @@ pub fn install_engine_visibility_hooks(engine: HMODULE) {
         ORIG_CREATE.store(od, Ordering::Release);
         ORIG_COMBINED_CREATE.store(oe, Ordering::Release);
 
-        LIGHT_PREP_RETURN_0.store(base.add(layout.prep_call_a_rva + 5) as usize, Ordering::Relaxed);
-        LIGHT_PREP_RETURN_1.store(base.add(layout.prep_call_b_rva + 5) as usize, Ordering::Relaxed);
+        LIGHT_PREP_RETURN_0.store(base.add(vis.prep_call_a_rva + 5) as usize, Ordering::Relaxed);
+        LIGHT_PREP_RETURN_1.store(base.add(vis.prep_call_b_rva + 5) as usize, Ordering::Relaxed);
         RENDERER_CREATE_RETURN_0.store(
-            base.add(layout.renderer_call_a_rva + 5) as usize,
+            base.add(vis.renderer_call_a_rva + 5) as usize,
             Ordering::Relaxed,
         );
         RENDERER_CREATE_RETURN_1.store(
-            base.add(layout.renderer_call_b_rva + 5) as usize,
+            base.add(vis.renderer_call_b_rva + 5) as usize,
             Ordering::Relaxed,
         );
         MAIN_RENDERER_CREATE_RETURN.store(
-            base.add(layout.main_renderer_call_rva + 5) as usize,
+            base.add(vis.main_renderer_call_rva + 5) as usize,
             Ordering::Relaxed,
         );
 
@@ -1437,7 +1441,8 @@ pub fn install_engine_visibility_hooks(engine: HMODULE) {
 
         INSTALLED.store(true, Ordering::Release);
         log_msg!(
-            "[V41-CULL] Verified main combined + alternate renderer task creation, frustum/occlusion/light preparation ready. F6: Native (0) <-> Smart 360 (4); initial mode={}\n",
+            "[V41-CULL] Verified main combined + alternate renderer task creation, frustum/occlusion/light preparation ready (mode={}). F6: Native (0) <-> Smart 360 (4); initial mode={}\n",
+            identity.mode.as_str(),
             MODE.load(Ordering::Relaxed)
         );
     }

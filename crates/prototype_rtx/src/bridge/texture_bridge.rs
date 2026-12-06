@@ -26,7 +26,7 @@ use crate::bridge::submission_diagnostics::{
     DepthQueryState,
 };
 use crate::bridge::sun_bridge::{
-    configure_sun_bridge, current_sun_pose, observe_sky_sun, reset_sun_observation,
+    configure_sun_bridge, has_fresh_skydome_sample, observe_sky_sun, reset_sun_observation,
     update_sun_bridge,
 };
 use crate::bridge::vehicle_paint::{
@@ -35,8 +35,10 @@ use crate::bridge::vehicle_paint::{
 };
 use crate::bridge::vehicle_pbr::{flush_vehicle_pbr, initialize_vehicle_pbr};
 use crate::bridge::vertex_range_guard::{
-    inspect_bound_geometry_for_static_ffp, set_vertex_range_guard_enabled,
+    inspect_bound_geometry_for_static_ffp, set_vertex_range_guard_enabled, IndexedDrawPlan,
+    StaticFfpGeometryInspection,
 };
+use crate::bridge::vram_guard::is_transition_cooldown_active;
 use crate::bridge::window_glow::{report_window_glow, reset_window_glow, WindowGlowDraw};
 use crate::engine::main_camera::{current_main_camera_eye_forward, current_main_camera_vp};
 use crate::engine::visibility::{
@@ -49,22 +51,24 @@ use crate::engine::visibility::{
 };
 use crate::ffi::d3d9::{
     com_add_ref, com_release, d3dshader_version_major, dev_create_pixel_shader, dev_create_query,
-    dev_create_texture, dev_create_vertex_shader, dev_get_indices, dev_get_pixel_shader,
-    dev_get_pixel_shader_constant_b, dev_get_pixel_shader_constant_f, dev_get_render_state,
-    dev_get_render_target, dev_get_sampler_state, dev_get_stream_source, dev_get_texture,
-    dev_get_texture_stage_state, dev_get_transform, dev_get_vertex_declaration,
-    dev_get_vertex_shader, dev_get_vertex_shader_constant_f, dev_get_viewport,
+    dev_create_texture, dev_create_vertex_shader, dev_get_fvf, dev_get_indices,
+    dev_get_pixel_shader, dev_get_pixel_shader_constant_b, dev_get_pixel_shader_constant_f,
+    dev_get_render_state, dev_get_render_target, dev_get_sampler_state, dev_get_stream_source,
+    dev_get_texture, dev_get_texture_stage_state, dev_get_transform, dev_get_vertex_declaration,
+    dev_get_vertex_shader, dev_get_vertex_shader_constant_f, dev_get_viewport, dev_set_fvf,
     dev_set_pixel_shader, dev_set_render_state, dev_set_sampler_state, dev_set_texture,
-    dev_set_texture_stage_state, dev_set_vertex_shader, failed, ib_get_desc, ps_get_function,
-    query_issue, res_get_type, succeeded, surf_get_desc, tex_get_level_desc, tex_lock_rect,
-    tex_unlock_rect, vb_get_desc, vdecl_get_declaration, vs_get_function, ComRef, D3DBLENDOP_ADD,
-    D3DBLEND_INVSRCALPHA, D3DBLEND_ONE, D3DBLEND_SRCALPHA, D3DCMP_LESSEQUAL, D3DFMT_A16B16G16R16F,
-    D3DFMT_A1R5G5B5, D3DFMT_A4R4G4B4, D3DFMT_A8B8G8R8, D3DFMT_A8R8G8B8, D3DFMT_DXT1, D3DFMT_DXT2,
-    D3DFMT_DXT3, D3DFMT_DXT4, D3DFMT_DXT5, D3DFMT_R5G6B5, D3DFMT_UNKNOWN, D3DFMT_X8B8G8R8,
-    D3DFMT_X8R8G8B8, D3DFORMAT, D3DINDEXBUFFER_DESC, D3DISSUE_BEGIN, D3DISSUE_END, D3DLOCKED_RECT,
-    D3DMATRIX, D3DPOOL_MANAGED, D3DPRIMITIVETYPE, D3DQUERYTYPE_OCCLUSION, D3DRENDERSTATETYPE,
+    dev_set_texture_stage_state, dev_set_vertex_declaration, dev_set_vertex_shader, failed,
+    ib_get_desc, ps_get_function,
+    query_issue, res_get_type, succeeded, surf_get_desc, tex_get_level_count, tex_get_level_desc,
+    tex_lock_rect, tex_unlock_rect, vb_get_desc, vdecl_get_declaration, vs_get_function, ComRef,
+    D3DBLENDOP_ADD, D3DBLEND_INVSRCALPHA, D3DBLEND_ONE, D3DBLEND_SRCALPHA, D3DCMP_LESSEQUAL,
+    D3DFMT_A16B16G16R16F, D3DFMT_A1R5G5B5, D3DFMT_A4R4G4B4, D3DFMT_A8B8G8R8, D3DFMT_A8R8G8B8,
+    D3DFMT_DXT1, D3DFMT_DXT2, D3DFMT_DXT3, D3DFMT_DXT4, D3DFMT_DXT5, D3DFMT_R5G6B5,
+    D3DFMT_UNKNOWN, D3DFMT_X8B8G8R8, D3DFMT_X8R8G8B8, D3DFORMAT, D3DINDEXBUFFER_DESC,
+    D3DISSUE_BEGIN, D3DISSUE_END, D3DLOCKED_RECT, D3DLOCK_READONLY, D3DMATRIX, D3DPOOL_MANAGED, D3DPRIMITIVETYPE, D3DQUERYTYPE_OCCLUSION, D3DRENDERSTATETYPE,
     D3DRS_ALPHABLENDENABLE, D3DRS_ALPHAFUNC, D3DRS_ALPHAREF, D3DRS_ALPHATESTENABLE, D3DRS_BLENDOP,
-    D3DRS_COLORWRITEENABLE, D3DRS_CULLMODE, D3DRS_DEPTHBIAS, D3DRS_DESTBLEND, D3DRS_LIGHTING,
+    D3DRS_COLORVERTEX, D3DRS_COLORWRITEENABLE, D3DRS_CULLMODE, D3DRS_DEPTHBIAS, D3DRS_DESTBLEND,
+    D3DRS_LIGHTING,
     D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_SRCBLEND, D3DRS_TEXTUREFACTOR, D3DRS_ZENABLE, D3DRS_ZFUNC,
     D3DRS_ZWRITEENABLE, D3DRTYPE_TEXTURE, D3DSAMPLERSTATETYPE, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV,
     D3DSAMP_ADDRESSW, D3DSAMP_BORDERCOLOR, D3DSAMP_MAGFILTER, D3DSAMP_MAXANISOTROPY,
@@ -84,10 +88,13 @@ use crate::ffi::d3dx9::{
     ID3DXBuffer, D3DFMT_FROM_FILE, D3DXIFF_DDS, D3DX_DEFAULT, D3DX_FILTER_NONE, D3DX_FROM_FILE,
 };
 use crate::log_msg;
+use crate::math::bc_image::decode_bc_image;
 use crate::math::matrix;
+use crate::math::texture_hash::long_texture_hash;
 use crate::policy::captured_uv_rules::captured_texcoord_index;
+use crate::bridge::api_lights::request_engine_lights_dump;
 use crate::policy::hotkey_policy::{
-    accept_plugin_hotkeys, plugin_hotkey, valid_capture_label, HotkeyEdge,
+    accept_plugin_hotkeys, plugin_hotkey, valid_capture_label, HotkeyEdge, VK_LIGHT_DUMP_F11,
 };
 use crate::policy::material_policy::{choose_material_sampler, should_capture_material};
 use crate::policy::particle_probe_policy::{particle_byte_range, ParticleSampleWindow};
@@ -105,14 +112,15 @@ use crate::policy::visibility_policy::{
 use crate::scopes::draw_state_scope::TextureCoordinatesScope;
 use crate::scopes::ffp_texture_scope::SingleTextureScope;
 use crate::shaders::shader_fixes::{
-    is_additive_pass_candidate, is_backdrop_material, is_captured_shadow_target,
-    is_captured_zfill_pair_ex, is_d331_zfill_pair, is_depth_color_prepass,
-    is_depth_disabled_soft_sprite, is_direct_sprite_pair, is_managed_diagnostic_texture,
-    is_midground_pair, is_opaque_midground, is_planar_lod_pair, is_rgb_only_additive_pair,
-    is_sky_or_backdrop_material, is_soft_sprite_blend, is_soft_sprite_pair, is_vehicle_glass_pair,
-    is_vertex_captured_fire, is_volume_smoke_pair, is_water_material_pair, is_window_glow_pair,
-    pack_glass_material, pack_vehicle_paint, relocate_pixel_sampler0, solid_vehicle_register,
-    swap_planar_texcoord_semantics, verified_additive_pass, verified_albedo_sampler,
+    bake_backdrop_albedo, camo_vehicle_lod_register, is_additive_pass_candidate,
+    is_backdrop_material, is_captured_shadow_target, is_captured_zfill_pair_ex,
+    is_d331_zfill_pair, is_depth_color_prepass, is_depth_disabled_soft_sprite,
+    is_direct_sprite_pair, is_managed_diagnostic_texture, is_midground_pair, is_opaque_midground,
+    is_planar_lod_pair, is_rgb_only_additive_pair, is_sky_or_backdrop_material,
+    is_soft_sprite_blend, is_soft_sprite_pair, is_vertex_captured_fire, is_volume_smoke_pair,
+    is_water_material_pair, is_window_glow_pair, pack_glass_material, pack_vehicle_paint,
+    relocate_pixel_sampler0, solid_vehicle_register, swap_planar_texcoord_semantics,
+    vehicle_glass_registers, verified_additive_pass, verified_albedo_sampler,
     vertex_captured_sprite, window_glow_intensity, CapturedSprite, RasterPass,
 };
 use crate::shaders::shader_metadata::{
@@ -138,7 +146,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::System::WindowsProgramming::{
     GetPrivateProfileIntA, GetPrivateProfileStringA,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 const SAMPLER_STATES: [D3DSAMPLERSTATETYPE; 11] = [
@@ -301,6 +309,23 @@ impl PaintTexture {
 }
 
 #[derive(Clone, Copy)]
+struct BackdropTexture {
+    source: *mut IDirect3DBaseTexture9,
+    result: *mut IDirect3DTexture9,
+}
+
+unsafe impl Send for BackdropTexture {}
+
+impl BackdropTexture {
+    const fn empty() -> Self {
+        Self {
+            source: std::ptr::null_mut(),
+            result: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct RouteProbe {
     ps: u64,
     seen: u64,
@@ -418,6 +443,8 @@ pub fn particle_telemetry_snapshot() -> ParticleTelemetrySnapshot {
 
 static SFFP_BYPASSED: AtomicU64 = AtomicU64::new(0);
 static SFFP_KEPT_VS: AtomicU64 = AtomicU64::new(0);
+static SFFP_REJ_NON_INDEXED: AtomicU64 = AtomicU64::new(0);
+static SFFP_REJ_COOLDOWN: AtomicU64 = AtomicU64::new(0);
 static SFFP_REJ_SPECIAL: AtomicU64 = AtomicU64::new(0);
 static SFFP_REJ_SKY: AtomicU64 = AtomicU64::new(0);
 static SFFP_REJ_EXCLUDED: AtomicU64 = AtomicU64::new(0);
@@ -425,7 +452,57 @@ static SFFP_REJ_NO_WORLD: AtomicU64 = AtomicU64::new(0);
 static SFFP_REJ_BLEND: AtomicU64 = AtomicU64::new(0);
 static SFFP_REJ_SKINNED: AtomicU64 = AtomicU64::new(0);
 static SFFP_REJ_DECL: AtomicU64 = AtomicU64::new(0);
+static SFFP_REJ_OFFSET: AtomicU64 = AtomicU64::new(0);
+static SFFP_REJ_MUTATED: AtomicU64 = AtomicU64::new(0);
+static SFFP_REJ_UNVERIFIED: AtomicU64 = AtomicU64::new(0);
 static SFFP_REJ_DYNAMIC: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn record_static_ffp_reject(reject: StaticFfpReject) {
+    SFFP_KEPT_VS.fetch_add(1, Ordering::Relaxed);
+    match reject {
+        StaticFfpReject::NonIndexed => {
+            SFFP_REJ_NON_INDEXED.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::Cooldown => {
+            SFFP_REJ_COOLDOWN.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::SkyOrDepthState => {
+            SFFP_REJ_SKY.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::SpecialPass => {
+            SFFP_REJ_SPECIAL.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::ExcludedVs => {
+            SFFP_REJ_EXCLUDED.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::NoWorldMatrix => {
+            SFFP_REJ_NO_WORLD.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::AlphaBlend => {
+            SFFP_REJ_BLEND.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::SkinnedOrUi => {
+            SFFP_REJ_SKINNED.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::MissingDecl | StaticFfpReject::UnsupportedDecl => {
+            SFFP_REJ_DECL.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::UnsupportedGeometryOffset => {
+            SFFP_REJ_OFFSET.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::MutatedBuffer => {
+            SFFP_REJ_MUTATED.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::UnverifiedRange => {
+            SFFP_REJ_UNVERIFIED.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::DynamicBuffer => {
+            SFFP_REJ_DYNAMIC.fetch_add(1, Ordering::Relaxed);
+        }
+        StaticFfpReject::None | StaticFfpReject::Disabled => {}
+    }
+}
 
 // V60.1: One-shot 1-frame diagnostic dump for `ZWRITEENABLE==0` / sky / non-scene draws.
 static SFFP_DUMP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -527,6 +604,8 @@ pub struct StaticFfpTelemetrySnapshot {
     pub enabled: bool,
     pub bypassed: u64,
     pub kept_vs: u64,
+    pub rej_non_indexed: u64,
+    pub rej_cooldown: u64,
     pub rej_special: u64,
     pub rej_sky: u64,
     pub rej_excluded: u64,
@@ -534,6 +613,9 @@ pub struct StaticFfpTelemetrySnapshot {
     pub rej_blend: u64,
     pub rej_skinned: u64,
     pub rej_decl: u64,
+    pub rej_offset: u64,
+    pub rej_mutated: u64,
+    pub rej_unverified: u64,
     pub rej_dynamic: u64,
     pub top_vs: [(u64, u64); 8],
     pub top_vs_count: usize,
@@ -545,6 +627,8 @@ static LAST_STATIC_FFP_TELEMETRY: SrwLock<StaticFfpTelemetrySnapshot> =
         enabled: false,
         bypassed: 0,
         kept_vs: 0,
+        rej_non_indexed: 0,
+        rej_cooldown: 0,
         rej_special: 0,
         rej_sky: 0,
         rej_excluded: 0,
@@ -552,10 +636,33 @@ static LAST_STATIC_FFP_TELEMETRY: SrwLock<StaticFfpTelemetrySnapshot> =
         rej_blend: 0,
         rej_skinned: 0,
         rej_decl: 0,
+        rej_offset: 0,
+        rej_mutated: 0,
+        rej_unverified: 0,
         rej_dynamic: 0,
         top_vs: [(0, 0); 8],
         top_vs_count: 0,
     });
+
+pub fn reset_static_ffp_telemetry_for_test() {
+    SFFP_BYPASSED.store(0, Ordering::Relaxed);
+    SFFP_KEPT_VS.store(0, Ordering::Relaxed);
+    SFFP_REJ_NON_INDEXED.store(0, Ordering::Relaxed);
+    SFFP_REJ_COOLDOWN.store(0, Ordering::Relaxed);
+    SFFP_REJ_SPECIAL.store(0, Ordering::Relaxed);
+    SFFP_REJ_SKY.store(0, Ordering::Relaxed);
+    SFFP_REJ_EXCLUDED.store(0, Ordering::Relaxed);
+    SFFP_REJ_NO_WORLD.store(0, Ordering::Relaxed);
+    SFFP_REJ_BLEND.store(0, Ordering::Relaxed);
+    SFFP_REJ_SKINNED.store(0, Ordering::Relaxed);
+    SFFP_REJ_DECL.store(0, Ordering::Relaxed);
+    SFFP_REJ_OFFSET.store(0, Ordering::Relaxed);
+    SFFP_REJ_MUTATED.store(0, Ordering::Relaxed);
+    SFFP_REJ_UNVERIFIED.store(0, Ordering::Relaxed);
+    SFFP_REJ_DYNAMIC.store(0, Ordering::Relaxed);
+    *STATIC_FFP_VS_TABLE.write() = [(0, 0); 32];
+    *LAST_STATIC_FFP_TELEMETRY.write() = StaticFfpTelemetrySnapshot::default();
+}
 
 fn record_static_ffp_vs_hit(vs_hash: u64) {
     if vs_hash == 0 {
@@ -585,6 +692,8 @@ pub fn static_ffp_telemetry_snapshot() -> StaticFfpTelemetrySnapshot {
     if snap.bypassed == 0 && snap.kept_vs == 0 && (live_b != 0 || live_k != 0) {
         snap.bypassed = live_b;
         snap.kept_vs = live_k;
+        snap.rej_non_indexed = SFFP_REJ_NON_INDEXED.load(Ordering::Relaxed);
+        snap.rej_cooldown = SFFP_REJ_COOLDOWN.load(Ordering::Relaxed);
         snap.rej_special = SFFP_REJ_SPECIAL.load(Ordering::Relaxed);
         snap.rej_sky = SFFP_REJ_SKY.load(Ordering::Relaxed);
         snap.rej_excluded = SFFP_REJ_EXCLUDED.load(Ordering::Relaxed);
@@ -592,6 +701,9 @@ pub fn static_ffp_telemetry_snapshot() -> StaticFfpTelemetrySnapshot {
         snap.rej_blend = SFFP_REJ_BLEND.load(Ordering::Relaxed);
         snap.rej_skinned = SFFP_REJ_SKINNED.load(Ordering::Relaxed);
         snap.rej_decl = SFFP_REJ_DECL.load(Ordering::Relaxed);
+        snap.rej_offset = SFFP_REJ_OFFSET.load(Ordering::Relaxed);
+        snap.rej_mutated = SFFP_REJ_MUTATED.load(Ordering::Relaxed);
+        snap.rej_unverified = SFFP_REJ_UNVERIFIED.load(Ordering::Relaxed);
         snap.rej_dynamic = SFFP_REJ_DYNAMIC.load(Ordering::Relaxed);
     }
     snap
@@ -601,6 +713,8 @@ fn flush_static_ffp_telemetry() {
     let enabled = static_ffp_bypass_enabled();
     let bypassed = SFFP_BYPASSED.swap(0, Ordering::Relaxed);
     let kept_vs = SFFP_KEPT_VS.swap(0, Ordering::Relaxed);
+    let rej_non_indexed = SFFP_REJ_NON_INDEXED.swap(0, Ordering::Relaxed);
+    let rej_cooldown = SFFP_REJ_COOLDOWN.swap(0, Ordering::Relaxed);
     let rej_special = SFFP_REJ_SPECIAL.swap(0, Ordering::Relaxed);
     let rej_sky = SFFP_REJ_SKY.swap(0, Ordering::Relaxed);
     let rej_excluded = SFFP_REJ_EXCLUDED.swap(0, Ordering::Relaxed);
@@ -608,6 +722,9 @@ fn flush_static_ffp_telemetry() {
     let rej_blend = SFFP_REJ_BLEND.swap(0, Ordering::Relaxed);
     let rej_skinned = SFFP_REJ_SKINNED.swap(0, Ordering::Relaxed);
     let rej_decl = SFFP_REJ_DECL.swap(0, Ordering::Relaxed);
+    let rej_offset = SFFP_REJ_OFFSET.swap(0, Ordering::Relaxed);
+    let rej_mutated = SFFP_REJ_MUTATED.swap(0, Ordering::Relaxed);
+    let rej_unverified = SFFP_REJ_UNVERIFIED.swap(0, Ordering::Relaxed);
     let rej_dynamic = SFFP_REJ_DYNAMIC.swap(0, Ordering::Relaxed);
 
     let mut vs_entries = {
@@ -631,6 +748,8 @@ fn flush_static_ffp_telemetry() {
         enabled,
         bypassed,
         kept_vs,
+        rej_non_indexed,
+        rej_cooldown,
         rej_special,
         rej_sky,
         rej_excluded,
@@ -638,6 +757,9 @@ fn flush_static_ffp_telemetry() {
         rej_blend,
         rej_skinned,
         rej_decl,
+        rej_offset,
+        rej_mutated,
+        rej_unverified,
         rej_dynamic,
         top_vs,
         top_vs_count,
@@ -656,10 +778,12 @@ fn flush_static_ffp_telemetry() {
             top_str.push_str("none");
         }
         log_msg!(
-            "[V60-STATIC-FFP] enabled={} bypassed={} keptVs={} rej(sky={} special={} excl={} noWorld={} blend={} skin={} decl={} dyn={}) topVS=[{}]\n",
+            "[V60-STATIC-FFP] enabled={} bypassed={} keptVs={} rej(nonIdx={} cool={} sky={} special={} excl={} noWorld={} blend={} skin={} decl={} offset={} mut={} unv={} dyn={}) topVS=[{}]\n",
             enabled as i32,
             bypassed,
             kept_vs,
+            rej_non_indexed,
+            rej_cooldown,
             rej_sky,
             rej_special,
             rej_excluded,
@@ -667,6 +791,9 @@ fn flush_static_ffp_telemetry() {
             rej_blend,
             rej_skinned,
             rej_decl,
+            rej_offset,
+            rej_mutated,
+            rej_unverified,
             rej_dynamic,
             top_str
         );
@@ -773,6 +900,8 @@ struct TextureBridgeState {
     bus_trace_count: u32,
     paint_textures: [PaintTexture; 256],
     paint_texture_count: usize,
+    backdrop_textures: [BackdropTexture; 8],
+    backdrop_texture_count: usize,
     route_direct_sprites: bool,
     rasterize_volume_smoke: bool,
     capture_volume_smoke: bool,
@@ -807,6 +936,7 @@ struct TextureBridgeState {
     frame_planar: u64,
     frame_uv: u64,
     hotkeys: [HotkeyEdge; 4],
+    light_dump_hotkey: HotkeyEdge,
     capture_key: u32,
     request_poll_tick: DWORD,
     request_arm_tick: DWORD,
@@ -861,7 +991,7 @@ impl TextureBridgeState {
             approximate_vehicle_paint: true,
             fix_solid_vehicles: true,
             route_soft_sprites: true,
-            fix_backdrop_color: true,
+            fix_backdrop_color: false,
             fix_additive_opacity: true,
             route_window_glow: true,
             fix_vehicle_glass: true,
@@ -874,6 +1004,8 @@ impl TextureBridgeState {
             bus_trace_count: 0,
             paint_textures: [PaintTexture::empty(); 256],
             paint_texture_count: 0,
+            backdrop_textures: [BackdropTexture::empty(); 8],
+            backdrop_texture_count: 0,
             route_direct_sprites: true,
             rasterize_volume_smoke: true,
             capture_volume_smoke: true,
@@ -908,6 +1040,7 @@ impl TextureBridgeState {
             frame_planar: 0,
             frame_uv: 0,
             hotkeys: [HotkeyEdge::default(); 4],
+            light_dump_hotkey: HotkeyEdge::default(),
             capture_key: 0,
             request_poll_tick: 0,
             request_arm_tick: 0,
@@ -1373,6 +1506,185 @@ unsafe fn prepare_solid_texture(
     prepare_solid_color_texture(st, dev, color)
 }
 
+unsafe fn prepare_backdrop_texture(
+    st: &mut TextureBridgeState,
+    dev: *mut IDirect3DDevice9,
+    src: *mut IDirect3DBaseTexture9,
+) -> *mut IDirect3DTexture9 {
+    if src.is_null() {
+        return std::ptr::null_mut();
+    }
+    for i in 0..st.backdrop_texture_count {
+        if st.backdrop_textures[i].source == src {
+            return st.backdrop_textures[i].result;
+        }
+    }
+    if st.backdrop_texture_count == st.backdrop_textures.len()
+        || res_get_type(src) != D3DRTYPE_TEXTURE
+    {
+        return std::ptr::null_mut();
+    }
+    let src_tex = src as *mut IDirect3DTexture9;
+    let mut d = D3DSURFACE_DESC::default();
+    if failed(tex_get_level_desc(src_tex, 0, &mut d))
+        || d.pool != D3DPOOL_MANAGED
+        || d.usage != 0
+        || d.width == 0
+        || d.height == 0
+        || d.width > 1024
+        || d.height > 1024
+    {
+        return std::ptr::null_mut();
+    }
+    let bc: u32 = match d.format {
+        D3DFMT_DXT1 => 1,
+        D3DFMT_DXT3 => 2,
+        D3DFMT_DXT5 => 3,
+        D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 => 4,
+        _ => return std::ptr::null_mut(),
+    };
+    let mut src_lock = D3DLOCKED_RECT::default();
+    if failed(tex_lock_rect(
+        src_tex,
+        0,
+        &mut src_lock,
+        std::ptr::null(),
+        D3DLOCK_READONLY,
+    )) || src_lock.p_bits.is_null()
+    {
+        return std::ptr::null_mut();
+    }
+    let w = d.width;
+    let h = d.height;
+    let mut decoded = vec![0u32; (w as usize) * (h as usize)];
+    let decode_ok = if bc <= 3 {
+        let block_bytes = if bc == 1 { 8usize } else { 16usize };
+        let row_bytes = (((w + 3) / 4) as usize) * block_bytes;
+        let block_rows = ((h + 3) / 4) as usize;
+        if (src_lock.pitch as usize) >= row_bytes && block_rows > 0 {
+            let pitch = src_lock.pitch as usize;
+            let total = (block_rows - 1) * pitch + row_bytes;
+            let data = std::slice::from_raw_parts(src_lock.p_bits as *const u8, total);
+            decode_bc_image(data, pitch, bc, w, h, &mut decoded);
+            true
+        } else {
+            false
+        }
+    } else {
+        let row_bytes = (w as usize) * 4;
+        if (src_lock.pitch as usize) >= row_bytes {
+            let pitch = src_lock.pitch as usize;
+            let base = src_lock.p_bits as *const u8;
+            let opaque_or = if d.format == D3DFMT_X8R8G8B8 {
+                0xFF00_0000u32
+            } else {
+                0
+            };
+            for y in 0..(h as usize) {
+                let row = std::slice::from_raw_parts(base.add(y * pitch) as *const u32, w as usize);
+                for x in 0..(w as usize) {
+                    decoded[y * (w as usize) + x] = row[x] | opaque_or;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
+    let unlocked = succeeded(tex_unlock_rect(src_tex, 0));
+    if !decode_ok || !unlocked {
+        return std::ptr::null_mut();
+    }
+
+    let mut mip = Vec::with_capacity(decoded.len());
+    bake_backdrop_albedo(&decoded, &mut mip);
+    let mip_bytes = std::slice::from_raw_parts(mip.as_ptr() as *const u8, mip.len() * 4);
+    let baked_hash = long_texture_hash(mip_bytes);
+
+    let mut out_tex: ComRef<IDirect3DTexture9> = ComRef::null();
+    if failed(dev_create_texture(
+        dev,
+        w,
+        h,
+        0,
+        0,
+        D3DFMT_A8R8G8B8,
+        D3DPOOL_MANAGED,
+        out_tex.out_ptr(),
+        std::ptr::null_mut(),
+    )) || out_tex.is_null()
+    {
+        return std::ptr::null_mut();
+    }
+
+    let raw = out_tex.as_ptr();
+    let levels = tex_get_level_count(raw);
+    let mut mw = w;
+    let mut mh = h;
+    for level in 0..levels {
+        let mut lock = D3DLOCKED_RECT::default();
+        if failed(tex_lock_rect(raw, level, &mut lock, std::ptr::null(), 0))
+            || lock.p_bits.is_null()
+        {
+            return std::ptr::null_mut();
+        }
+        let dst_base = lock.p_bits as *mut u8;
+        let pitch = lock.pitch as usize;
+        for y in 0..mh {
+            std::ptr::copy_nonoverlapping(
+                mip.as_ptr().add((y as usize) * (mw as usize)) as *const u8,
+                dst_base.add((y as usize) * pitch),
+                (mw as usize) * 4,
+            );
+        }
+        if failed(tex_unlock_rect(raw, level)) {
+            return std::ptr::null_mut();
+        }
+        if mw == 1 && mh == 1 {
+            break;
+        }
+        let nw = (mw / 2).max(1);
+        let nh = (mh / 2).max(1);
+        let mut next = vec![0u32; (nw as usize) * (nh as usize)];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut pixel = 0u32;
+                for shift in [0u32, 8, 16, 24] {
+                    let mut sum = 0u32;
+                    for dy in 0..2u32 {
+                        for dx in 0..2u32 {
+                            let sy = (2 * y + dy).min(mh - 1);
+                            let sx = (2 * x + dx).min(mw - 1);
+                            sum += (mip[(sy * mw + sx) as usize] >> shift) & 255;
+                        }
+                    }
+                    pixel |= ((sum + 2) / 4) << shift;
+                }
+                next[(y * nw + x) as usize] = pixel;
+            }
+        }
+        mip = next;
+        mw = nw;
+        mh = nh;
+    }
+
+    com_add_ref(src);
+    com_add_ref(raw);
+    let idx = st.backdrop_texture_count;
+    st.backdrop_texture_count += 1;
+    st.backdrop_textures[idx] = BackdropTexture {
+        source: src,
+        result: raw,
+    };
+    log_msg!(
+        "[V60-BACKDROP] baked horizon texture {}x{} hash={:016X}\n",
+        w,
+        h,
+        baked_hash
+    );
+    raw
+}
+
 unsafe fn color_texture(tex: *mut IDirect3DBaseTexture9) -> bool {
     if tex.is_null() || res_get_type(tex) != D3DRTYPE_TEXTURE {
         return false;
@@ -1448,6 +1760,7 @@ fn load_settings(st: &mut TextureBridgeState) {
     );
     configure_sun_bridge(&ini);
     configure_remix_api_from_ini_path(&ini);
+    crate::street_lamps::configure_street_lamps_from_ini_path(&ini);
     let smart_secs = ["Smart360", "Visibility", "Compatibility"];
     let smart_cfg = Smart360Config {
         enabled: read_ini_int_sections(&ini, &smart_secs, "Smart360Enabled", 1) != 0,
@@ -1571,7 +1884,7 @@ fn load_settings(st: &mut TextureBridgeState) {
     st.route_window_glow = read_ini_int(&ini, "Compatibility", "RouteWindowGlow", 1) != 0;
     st.route_facade_glow = read_ini_int(&ini, "Compatibility", "RouteFacadeGlow", 1) != 0;
     st.route_soft_sprites = read_ini_int(&ini, "Compatibility", "RouteSoftParticleSprites", 1) != 0;
-    st.fix_backdrop_color = read_ini_int(&ini, "Compatibility", "FixBackdropColor", 1) != 0;
+    st.fix_backdrop_color = read_ini_int(&ini, "Compatibility", "FixBackdropColor", 0) != 0;
     set_vertex_range_guard_enabled(
         read_ini_int(&ini, "Compatibility", "FixVertexBufferRange", 1) != 0,
     );
@@ -2395,6 +2708,11 @@ pub fn texture_bridge_frame(camera_ready: bool) {
         if presses[3] {
             load_settings(st);
         }
+        let alt_down = (unsafe { GetAsyncKeyState(VK_MENU as i32) } & (0x8000u16 as i16)) != 0;
+        let f11_down = (unsafe { GetAsyncKeyState(VK_LIGHT_DUMP_F11 as i32) } & (0x8000u16 as i16)) != 0;
+        if st.light_dump_hotkey.pressed(f11_down, allowed && !alt_down) {
+            let _ = request_engine_lights_dump();
+        }
         poll_capture_request(st, allowed, camera_ready);
 
         let periodic = st.frame % 300 == 0;
@@ -2614,8 +2932,14 @@ pub fn reset_texture_bridge() {
                 com_release(st.paint_textures[i].texture);
                 st.paint_textures[i] = PaintTexture::empty();
             }
+            for i in 0..st.backdrop_texture_count {
+                com_release(st.backdrop_textures[i].source);
+                com_release(st.backdrop_textures[i].result);
+                st.backdrop_textures[i] = BackdropTexture::empty();
+            }
         }
         st.paint_texture_count = 0;
+        st.backdrop_texture_count = 0;
         unsafe {
             for (_, s) in st.shaders.drain() {
                 com_release(s.planar_vs);
@@ -3019,14 +3343,14 @@ impl DepthColorDraw {
         // frustum, and (2) small non-occluder clutter meshes (<= depth_min_primitives).
         // Large on-screen occluders (>96 tris), world-space chunks, and capture/query frames
         // stay untouched so D24S8 depth, soft effects, and occlusion queries remain accurate.
-        // V59: Never skip zfill inside interiors (when `current_sun_pose().is_none()`, e.g., Morgue)
+        // V59: Never skip zfill inside interiors (when `has_fresh_skydome_sample()` is false, e.g., Morgue)
         // or on large road/terrain/building occluders (`primitive_count >= 512`), preventing
         // flickering roads, horizon blocks, and interior lighting anchors.
         if writes_rgb
             && smart360_offscreen_depth_skip_active()
             && !CAPTURE_ACTIVE.load(Ordering::Relaxed)
             && current_depth_query_state() == DepthQueryState::Idle
-            && current_sun_pose().is_some()
+            && has_fresh_skydome_sample()
             && draw.primitive_count < 512
         {
             let wvp_reg = if vertex.wvp_register >= 0 {
@@ -3141,6 +3465,27 @@ impl Drop for DepthColorDraw {
     }
 }
 
+struct PendingStaticFfpEval {
+    bypass_on: bool,
+    dump_active: bool,
+    cur_frame: u32,
+    ps_hash: u64,
+    vs_hash: u64,
+    donor: i32,
+    tex_type: u32,
+    z_enable_val: DWORD,
+    z_write_val: DWORD,
+    z_func_val: DWORD,
+    cull_mode_val: DWORD,
+    alpha_blend_enabled: bool,
+    non_scene_camera: bool,
+    sky_or_backdrop: bool,
+    uv_applied: bool,
+    eff_tci: u8,
+    orig_vs: ComRef<IDirect3DVertexShader9>,
+    orig_ps: ComRef<IDirect3DPixelShader9>,
+}
+
 pub struct MaterialDrawScope {
     single_texture: SingleTextureScope<*mut IDirect3DDevice9>,
     coordinates: TextureCoordinatesScope<*mut IDirect3DDevice9>,
@@ -3187,14 +3532,23 @@ pub struct MaterialDrawScope {
     tint_changed: bool,
     original_tint: DWORD,
     original_tint_stages: [DWORD; 3],
-    // V60 Stage 0: D3D9 FFP Static Bypass saved stage/lighting states
+    // V60 Stage 0: D3D9 FFP Static Bypass saved stage, lighting, decl/FVF & coordinate states
     ffp_bypass_applied: bool,
-    ffp_stage0_saved: [DWORD; 4],
+    ffp_stage0_saved: [DWORD; 6],
     ffp_stage0_writes: u8,
     ffp_stage1_saved: [DWORD; 2],
     ffp_stage1_writes: u8,
     ffp_lighting_saved: DWORD,
     ffp_lighting_changed: bool,
+    ffp_colorvertex_saved: DWORD,
+    ffp_colorvertex_changed: bool,
+    ffp_coords_applied_here: bool,
+    ffp_orig_decl: *mut IDirect3DVertexDeclaration9,
+    ffp_orig_fvf: DWORD,
+    ffp_decl_changed: bool,
+    ffp_pending: Option<PendingStaticFfpEval>,
+    // Resolved diffuse/albedo texture pointer for street lamp profile matching (valid for scope lifetime).
+    albedo_texture: *mut IDirect3DBaseTexture9,
 }
 
 impl MaterialDrawScope {
@@ -3255,12 +3609,20 @@ impl MaterialDrawScope {
             original_tint: 0,
             original_tint_stages: [0; 3],
             ffp_bypass_applied: false,
-            ffp_stage0_saved: [0; 4],
+            ffp_stage0_saved: [0; 6],
             ffp_stage0_writes: 0,
             ffp_stage1_saved: [0; 2],
             ffp_stage1_writes: 0,
             ffp_lighting_saved: 0,
             ffp_lighting_changed: false,
+            ffp_colorvertex_saved: 0,
+            ffp_colorvertex_changed: false,
+            ffp_coords_applied_here: false,
+            ffp_orig_decl: std::ptr::null_mut(),
+            ffp_orig_fvf: 0,
+            ffp_decl_changed: false,
+            ffp_pending: None,
+            albedo_texture: std::ptr::null_mut(),
         };
         scope.init(
             dev,
@@ -3287,6 +3649,11 @@ impl MaterialDrawScope {
     #[inline]
     pub fn should_skip_draw(&self) -> bool {
         self.skip_draw
+    }
+
+    #[inline]
+    pub fn albedo_texture(&self) -> *mut IDirect3DBaseTexture9 {
+        self.albedo_texture
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3612,39 +3979,42 @@ impl MaterialDrawScope {
             && fix_vehicle_glass
             && shader.rule_stage < 0
             && vertex.is_some()
-            && is_vehicle_glass_pair(shader.hash, vs_hash)
         {
-            let mut color = [0.0f32; 4];
-            let mut opacity = [0.0f32; 4];
-            let mut lod = [0.0f32; 4];
-            let (mut packed, mut blend, mut src, mut dst, mut op) = (0u32, 0u32, 0u32, 0u32, 0u32);
-            if succeeded(dev_get_render_state(dev, D3DRS_ALPHABLENDENABLE, &mut blend))
-                && blend != 0
-                && succeeded(dev_get_render_state(dev, D3DRS_SRCBLEND, &mut src))
-                && src == D3DBLEND_SRCALPHA
-                && succeeded(dev_get_render_state(dev, D3DRS_DESTBLEND, &mut dst))
-                && dst == D3DBLEND_INVSRCALPHA
-                && succeeded(dev_get_render_state(dev, D3DRS_BLENDOP, &mut op))
-                && op == D3DBLENDOP_ADD
-                && succeeded(dev_get_pixel_shader_constant_f(dev, 50, color.as_mut_ptr(), 1))
-                && succeeded(dev_get_pixel_shader_constant_f(dev, 78, opacity.as_mut_ptr(), 1))
-                && succeeded(dev_get_pixel_shader_constant_f(dev, 68, lod.as_mut_ptr(), 1))
-                && pack_glass_material(&color, opacity[0], lod[0], &mut packed, &mut glass_factor)
+            if let Some((color_reg, opacity_reg, lod_reg)) =
+                vehicle_glass_registers(shader.hash, vs_hash)
             {
-                let (rps, stex) = with_state(|st| {
-                    let rps = prepare_relocated_shader(st, dev, shader.key);
-                    let stex = if !rps.is_null() {
-                        prepare_solid_color_texture(st, dev, packed)
-                    } else {
-                        std::ptr::null_mut()
-                    };
-                    (rps, stex)
-                });
-                relocated_ps = rps;
-                if !stex.is_null() {
-                    solid_texture = stex;
-                    glass = true;
-                    solid_register = 50;
+                let mut color = [0.0f32; 4];
+                let mut opacity = [0.0f32; 4];
+                let mut lod = [0.0f32; 4];
+                let (mut packed, mut blend, mut src, mut dst, mut op) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                if succeeded(dev_get_render_state(dev, D3DRS_ALPHABLENDENABLE, &mut blend))
+                    && blend != 0
+                    && succeeded(dev_get_render_state(dev, D3DRS_SRCBLEND, &mut src))
+                    && src == D3DBLEND_SRCALPHA
+                    && succeeded(dev_get_render_state(dev, D3DRS_DESTBLEND, &mut dst))
+                    && dst == D3DBLEND_INVSRCALPHA
+                    && succeeded(dev_get_render_state(dev, D3DRS_BLENDOP, &mut op))
+                    && op == D3DBLENDOP_ADD
+                    && succeeded(dev_get_pixel_shader_constant_f(dev, color_reg, color.as_mut_ptr(), 1))
+                    && succeeded(dev_get_pixel_shader_constant_f(dev, opacity_reg, opacity.as_mut_ptr(), 1))
+                    && succeeded(dev_get_pixel_shader_constant_f(dev, lod_reg, lod.as_mut_ptr(), 1))
+                    && pack_glass_material(&color, opacity[0], lod[0], &mut packed, &mut glass_factor)
+                {
+                    let (rps, stex) = with_state(|st| {
+                        let rps = prepare_relocated_shader(st, dev, shader.key);
+                        let stex = if !rps.is_null() {
+                            prepare_solid_color_texture(st, dev, packed)
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        (rps, stex)
+                    });
+                    relocated_ps = rps;
+                    if !stex.is_null() {
+                        solid_texture = stex;
+                        glass = true;
+                        solid_register = color_reg as i32;
+                    }
                 }
             }
         }
@@ -4102,6 +4472,9 @@ impl MaterialDrawScope {
             }
             return;
         }
+        if (donor as usize) < textures.len() {
+            self.albedo_texture = textures[donor as usize].as_ptr();
+        }
         if let Some(p) = probe {
             with_state(|st| st.route_probes[p].donor += 1);
         }
@@ -4203,6 +4576,18 @@ impl MaterialDrawScope {
             }
         }
 
+        let mut baked_backdrop: *mut IDirect3DTexture9 = std::ptr::null_mut();
+        if fix_backdrop_color
+            && vertex.is_some()
+            && is_backdrop_material(shader.hash, vs_hash)
+            && donor == 2
+            && shader.rule_stage < 0
+        {
+            baked_backdrop = with_state(|st| {
+                prepare_backdrop_texture(st, dev, textures[2].as_ptr())
+            });
+        }
+
         if donor > 0 || solid_register >= 0 || !premultiplied_atlas.is_null() {
             let mut source_values = [0u32; 11];
             if !self.relocated_sampler && failed(dev_get_texture(dev, 0, &mut self.original_texture))
@@ -4240,6 +4625,8 @@ impl MaterialDrawScope {
                 baked_paint as *mut IDirect3DBaseTexture9
             } else if solid_register >= 0 {
                 solid_texture as *mut IDirect3DBaseTexture9
+            } else if !baked_backdrop.is_null() {
+                baked_backdrop as *mut IDirect3DBaseTexture9
             } else {
                 textures[donor as usize].as_ptr()
             };
@@ -4374,6 +4761,35 @@ impl MaterialDrawScope {
             && shader.rule_stage < 0
         {
             with_state(|st| st.frame_backdrop += 1);
+        }
+        let camo_lod_reg = if enabled && world && vertex.is_some() && shader.rule_stage < 0 {
+            camo_vehicle_lod_register(shader.hash, vs_hash)
+        } else {
+            -1
+        };
+        if camo_lod_reg >= 0 && !self.sprite_stages_changed {
+            let (mut blend, mut src, mut dst, mut op) = (0u32, 0u32, 0u32, 0u32);
+            let mut lod = [0.0f32; 4];
+            if succeeded(dev_get_render_state(dev, D3DRS_ALPHABLENDENABLE, &mut blend))
+                && blend != 0
+                && succeeded(dev_get_render_state(dev, D3DRS_SRCBLEND, &mut src))
+                && src == D3DBLEND_SRCALPHA
+                && succeeded(dev_get_render_state(dev, D3DRS_DESTBLEND, &mut dst))
+                && dst == D3DBLEND_INVSRCALPHA
+                && succeeded(dev_get_render_state(dev, D3DRS_BLENDOP, &mut op))
+                && op == D3DBLENDOP_ADD
+                && succeeded(dev_get_pixel_shader_constant_f(
+                    dev,
+                    camo_lod_reg as u32,
+                    lod.as_mut_ptr(),
+                    1,
+                ))
+                && lod[0].is_finite()
+                && (0.0..=1.0).contains(&lod[0])
+            {
+                let camo_factor = 0x00ff_ffff | (((lod[0] * 255.0 + 0.5) as DWORD) << 24);
+                self.apply_sprite_stages(true, true, false, Some(camo_factor), false);
+            }
         }
         if soft_sprite || direct_sprite {
             self.apply_sprite_stages(
@@ -4667,55 +5083,36 @@ impl MaterialDrawScope {
                 false
             };
 
+            let in_cooldown = is_transition_cooldown_active();
             let eff_tci = if (0..8).contains(&uv_rule) {
                 uv_rule as u8
             } else {
                 0u8
             };
-            let (decl_info, any_dynamic) = if bypass_on
+            let excluded = is_static_ffp_vs_excluded(vs_hash);
+
+            let pre_geom_eligible = draw.indexed
+                && !draw.user_memory
+                && !in_cooldown
                 && !sky_or_backdrop
                 && !non_scene_camera
                 && !sky_depth_state
                 && !non_2d_texture
                 && !special_pass
+                && !excluded
                 && has_world_and_wvp
                 && !alpha_blend_enabled
-                && !vs.is_null()
-                && draw.indexed
-                && !draw.user_memory
-            {
-                inspect_bound_geometry_for_static_ffp(dev)
-            } else {
-                (None, false)
-            };
+                && !vs.is_null();
 
-            let excluded = is_static_ffp_vs_excluded(vs_hash);
-            let cand = StaticFfpCandidate {
-                bypass_enabled: bypass_on,
-                world,
-                capturing,
-                indexed: draw.indexed,
-                user_memory: draw.user_memory,
-                special_pass,
-                sky_or_backdrop,
-                non_scene_camera,
-                sky_depth_state,
-                non_2d_texture,
-                vs_hash,
-                has_world_and_wvp,
-                alpha_blend_enabled,
-                texcoord_index: eff_tci,
-                decl: decl_info,
-                any_buffer_dynamic: any_dynamic,
-            };
-            let dummy_excl = [vs_hash];
-            let excl_slice: &[u64] = if excluded { &dummy_excl } else { &[] };
-            let decision = evaluate_static_ffp_candidate(&cand, excl_slice);
-
-            if dump_active {
-                record_static_ffp_sky_dump_draw(
+            if pre_geom_eligible {
+                // Defer geometry inspection & FFP bypass application until AFTER
+                // `VertexRangeGuard::prepare_indexed` returns the finalized `IndexedDrawPlan`
+                // so bounds checks see the final plan and `vr_guard` never overlaps `clean_ffp_decl`.
+                self.ffp_pending = Some(PendingStaticFfpEval {
+                    bypass_on,
+                    dump_active,
                     cur_frame,
-                    shader.hash,
+                    ps_hash: shader.hash,
                     vs_hash,
                     donor,
                     tex_type,
@@ -4726,56 +5123,168 @@ impl MaterialDrawScope {
                     alpha_blend_enabled,
                     non_scene_camera,
                     sky_or_backdrop,
-                    draw.primitive_count,
-                    decision,
-                );
-            }
+                    uv_applied,
+                    eff_tci,
+                    orig_vs: vs,
+                    orig_ps: ps,
+                });
+            } else {
+                let cand = StaticFfpCandidate {
+                    bypass_enabled: bypass_on,
+                    in_cooldown,
+                    world,
+                    capturing,
+                    indexed: draw.indexed,
+                    user_memory: draw.user_memory,
+                    special_pass,
+                    sky_or_backdrop,
+                    non_scene_camera,
+                    sky_depth_state,
+                    non_2d_texture,
+                    vs_hash,
+                    has_world_and_wvp,
+                    alpha_blend_enabled,
+                    texcoord_index: eff_tci,
+                    decl: None,
+                    invalid_stream_layout: false,
+                    prim_type: draw.prim_type,
+                    base_vertex: draw.base_vertex,
+                    any_stream_offset_nonzero: false,
+                    ib_range_verified: false,
+                    any_buffer_mutated: false,
+                    any_buffer_dynamic: false,
+                };
+                let dummy_excl = [vs_hash];
+                let excl_slice: &[u64] = if excluded { &dummy_excl } else { &[] };
+                let decision = evaluate_static_ffp_candidate(&cand, excl_slice);
 
-            if bypass_on {
-                match decision {
-                    StaticFfpReject::None => {
-                        if self.apply_static_ffp_bypass(
-                            vs.as_ptr(),
-                            ps.as_ptr(),
-                            uv_applied,
-                            eff_tci as DWORD,
-                        ) {
-                            SFFP_BYPASSED.fetch_add(1, Ordering::Relaxed);
-                            record_static_ffp_vs_hit(vs_hash);
-                        } else {
-                            SFFP_KEPT_VS.fetch_add(1, Ordering::Relaxed);
-                        }
+                if dump_active {
+                    record_static_ffp_sky_dump_draw(
+                        cur_frame,
+                        shader.hash,
+                        vs_hash,
+                        donor,
+                        tex_type,
+                        z_enable_val,
+                        z_write_val,
+                        z_func_val,
+                        cull_mode_val,
+                        alpha_blend_enabled,
+                        non_scene_camera,
+                        sky_or_backdrop,
+                        draw.primitive_count,
+                        decision,
+                    );
+                }
+
+                if bypass_on {
+                    record_static_ffp_reject(decision);
+                }
+            }
+        }
+    }
+
+    /// Evaluates geometry bounds against the FINAL `IndexedDrawPlan` returned by
+    /// `VertexRangeGuard::prepare_indexed` and applies `StaticFfpBypass` (`SetVertexShader(NULL)`
+    /// + `SetPixelShader(NULL)` + sanitized clean FFP `VertexDeclaration`) ONLY when:
+    /// - `VertexRangeGuard` did NOT override buffers/decls, alter `plan`, or fall back to
+    ///   sub-slice (`slicePass`) verification, AND
+    /// - all bound FFP streams, strides, declared bounds, global IB bounds, and permanent
+    ///   mutation checks pass on the finalized plan.
+    pub unsafe fn finalize_static_ffp_bypass(
+        &mut self,
+        plan: &IndexedDrawPlan,
+        vr_overrode: bool,
+        plan_changed: bool,
+        vr_exact_verified: bool,
+        vr_slice_fallback: bool,
+    ) {
+        let Some(p) = self.ffp_pending.take() else {
+            return;
+        };
+        let insp = if p.bypass_on {
+            inspect_bound_geometry_for_static_ffp(
+                self.device,
+                plan.prim_type,
+                plan.base_vertex,
+                plan.min_vertex,
+                plan.num_vertices,
+                plan.start_index,
+                plan.prim_count,
+                p.eff_tci,
+            )
+        } else {
+            StaticFfpGeometryInspection::default()
+        };
+        let vr_clean = !vr_overrode && !plan_changed && vr_exact_verified && !vr_slice_fallback;
+        let cand = StaticFfpCandidate {
+            bypass_enabled: p.bypass_on,
+            in_cooldown: false,
+            world: true,
+            capturing: false,
+            indexed: true,
+            user_memory: false,
+            special_pass: false,
+            sky_or_backdrop: false,
+            non_scene_camera: false,
+            sky_depth_state: false,
+            non_2d_texture: false,
+            vs_hash: p.vs_hash,
+            has_world_and_wvp: true,
+            alpha_blend_enabled: false,
+            texcoord_index: p.eff_tci,
+            decl: insp.decl,
+            invalid_stream_layout: insp.invalid_stream_layout,
+            prim_type: plan.prim_type,
+            base_vertex: plan.base_vertex,
+            any_stream_offset_nonzero: insp.any_stream_offset_nonzero,
+            ib_range_verified: vr_clean
+                && !insp.unregistered_buffer
+                && insp.pinned_for_static_ffp
+                && insp.ib_range_verified
+                && !insp.clean_ffp_decl.is_null(),
+            any_buffer_mutated: insp.any_buffer_mutated,
+            any_buffer_dynamic: insp.any_buffer_dynamic,
+        };
+        let decision = evaluate_static_ffp_candidate(&cand, &[]);
+
+        if p.dump_active {
+            record_static_ffp_sky_dump_draw(
+                p.cur_frame,
+                p.ps_hash,
+                p.vs_hash,
+                p.donor,
+                p.tex_type,
+                p.z_enable_val,
+                p.z_write_val,
+                p.z_func_val,
+                p.cull_mode_val,
+                p.alpha_blend_enabled,
+                p.non_scene_camera,
+                p.sky_or_backdrop,
+                plan.prim_count,
+                decision,
+            );
+        }
+
+        if p.bypass_on {
+            match decision {
+                StaticFfpReject::None => {
+                    if self.apply_static_ffp_bypass(
+                        p.orig_vs.as_ptr(),
+                        p.orig_ps.as_ptr(),
+                        insp.clean_ffp_decl,
+                        p.uv_applied,
+                        p.eff_tci as DWORD,
+                    ) {
+                        SFFP_BYPASSED.fetch_add(1, Ordering::Relaxed);
+                        record_static_ffp_vs_hit(p.vs_hash);
+                    } else {
+                        record_static_ffp_reject(StaticFfpReject::UnverifiedRange);
                     }
-                    reject => {
-                        SFFP_KEPT_VS.fetch_add(1, Ordering::Relaxed);
-                        match reject {
-                            StaticFfpReject::SkyOrDepthState => {
-                                SFFP_REJ_SKY.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StaticFfpReject::SpecialPass => {
-                                SFFP_REJ_SPECIAL.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StaticFfpReject::ExcludedVs => {
-                                SFFP_REJ_EXCLUDED.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StaticFfpReject::NoWorldMatrix => {
-                                SFFP_REJ_NO_WORLD.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StaticFfpReject::AlphaBlend => {
-                                SFFP_REJ_BLEND.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StaticFfpReject::SkinnedOrUi => {
-                                SFFP_REJ_SKINNED.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StaticFfpReject::MissingDecl | StaticFfpReject::UnsupportedDecl => {
-                                SFFP_REJ_DECL.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StaticFfpReject::DynamicBuffer => {
-                                SFFP_REJ_DYNAMIC.fetch_add(1, Ordering::Relaxed);
-                            }
-                            StaticFfpReject::None | StaticFfpReject::Disabled => {}
-                        }
-                    }
+                }
+                reject => {
+                    record_static_ffp_reject(reject);
                 }
             }
         }
@@ -4785,27 +5294,32 @@ impl MaterialDrawScope {
         &mut self,
         orig_vs: *mut IDirect3DVertexShader9,
         orig_ps: *mut IDirect3DPixelShader9,
+        clean_ffp_decl: *mut IDirect3DVertexDeclaration9,
         uv_already_applied: bool,
         texcoord_index: DWORD,
     ) -> bool {
-        if orig_vs.is_null() || orig_ps.is_null() {
+        if orig_vs.is_null() || orig_ps.is_null() || clean_ffp_decl.is_null() {
             return false;
         }
-        const S0_TYPES: [D3DTEXTURESTAGESTATETYPE; 4] = [
+        const S0_TYPES: [D3DTEXTURESTAGESTATETYPE; 6] = [
             D3DTSS_COLOROP,
             D3DTSS_COLORARG1,
+            D3DTSS_COLORARG2,
             D3DTSS_ALPHAOP,
             D3DTSS_ALPHAARG1,
+            D3DTSS_ALPHAARG2,
         ];
-        const S0_DESIRED: [DWORD; 4] = [
+        const S0_DESIRED: [DWORD; 6] = [
             D3DTOP_SELECTARG1,
             D3DTA_TEXTURE,
+            D3DTA_CURRENT,
             D3DTOP_SELECTARG1,
             D3DTA_TEXTURE,
+            D3DTA_CURRENT,
         ];
         const S1_TYPES: [D3DTEXTURESTAGESTATETYPE; 2] = [D3DTSS_COLOROP, D3DTSS_ALPHAOP];
 
-        for i in 0..4 {
+        for i in 0..6 {
             if failed(dev_get_texture_stage_state(
                 self.device,
                 0,
@@ -4829,26 +5343,37 @@ impl MaterialDrawScope {
             self.device,
             D3DRS_LIGHTING,
             &mut self.ffp_lighting_saved,
+        )) || failed(dev_get_render_state(
+            self.device,
+            D3DRS_COLORVERTEX,
+            &mut self.ffp_colorvertex_saved,
         )) {
             return false;
         }
+        let mut orig_decl: *mut IDirect3DVertexDeclaration9 = std::ptr::null_mut();
+        let mut orig_fvf: DWORD = 0;
+        if failed(dev_get_vertex_declaration(self.device, &mut orig_decl)) {
+            return false;
+        }
+        let _ = dev_get_fvf(self.device, &mut orig_fvf);
 
         // Ensure TEXCOORD[texcoord_index] (e.g. Stream 1 TEXCOORD0) feeds FFP Stage 0 cleanly.
-        let mut coords_applied_here = false;
+        self.ffp_coords_applied_here = false;
         if !uv_already_applied {
             if !self
                 .coordinates
                 .apply(texcoord_index, render_optimizations_enabled())
             {
                 self.coordinates.restore();
+                com_release(orig_decl);
                 return false;
             }
-            coords_applied_here = true;
+            self.ffp_coords_applied_here = true;
         }
 
         let optimize = render_optimizations_enabled();
         let mut ok = true;
-        for i in 0..4 {
+        for i in 0..6 {
             if optimize && self.ffp_stage0_saved[i] == S0_DESIRED[i] {
                 continue;
             }
@@ -4887,6 +5412,29 @@ impl MaterialDrawScope {
                 ok = false;
             }
         }
+        if ok && (!optimize || self.ffp_colorvertex_saved != 0) {
+            if succeeded(dev_set_render_state(self.device, D3DRS_COLORVERTEX, 0)) {
+                self.ffp_colorvertex_changed = true;
+            } else {
+                ok = false;
+            }
+        }
+        // Bind the sanitized FFP-only VertexDeclaration (TANGENT/BINORMAL/COLOR1+/extra TEXCOORDs stripped).
+        if ok {
+            if orig_decl != clean_ffp_decl {
+                if succeeded(dev_set_vertex_declaration(self.device, clean_ffp_decl)) {
+                    self.ffp_orig_decl = orig_decl;
+                    self.ffp_orig_fvf = orig_fvf;
+                    self.ffp_decl_changed = true;
+                    orig_decl = std::ptr::null_mut(); // ownership transferred to self.ffp_orig_decl
+                } else {
+                    ok = false;
+                }
+            } else {
+                com_release(orig_decl);
+                orig_decl = std::ptr::null_mut();
+            }
+        }
         if ok && succeeded(dev_set_vertex_shader(self.device, std::ptr::null_mut())) {
             if succeeded(dev_set_pixel_shader(self.device, std::ptr::null_mut())) {
                 self.original_vs = orig_vs;
@@ -4902,8 +5450,25 @@ impl MaterialDrawScope {
         }
 
         // Rollback partial state on failure
-        if coords_applied_here {
+        com_release(orig_decl);
+        if self.ffp_decl_changed {
+            if !self.ffp_orig_decl.is_null() {
+                dev_set_vertex_declaration(self.device, self.ffp_orig_decl);
+            } else if self.ffp_orig_fvf != 0 {
+                dev_set_fvf(self.device, self.ffp_orig_fvf);
+            }
+            com_release(self.ffp_orig_decl);
+            self.ffp_orig_decl = std::ptr::null_mut();
+            self.ffp_orig_fvf = 0;
+            self.ffp_decl_changed = false;
+        }
+        if self.ffp_coords_applied_here {
             self.coordinates.restore();
+            self.ffp_coords_applied_here = false;
+        }
+        if self.ffp_colorvertex_changed {
+            dev_set_render_state(self.device, D3DRS_COLORVERTEX, self.ffp_colorvertex_saved);
+            self.ffp_colorvertex_changed = false;
         }
         if self.ffp_lighting_changed {
             dev_set_render_state(self.device, D3DRS_LIGHTING, self.ffp_lighting_saved);
@@ -4914,7 +5479,7 @@ impl MaterialDrawScope {
                 dev_set_texture_stage_state(self.device, 1, S1_TYPES[i], self.ffp_stage1_saved[i]);
             }
         }
-        for i in 0..4 {
+        for i in 0..6 {
             if (self.ffp_stage0_writes & (1u8 << i)) != 0 {
                 dev_set_texture_stage_state(self.device, 0, S0_TYPES[i], self.ffp_stage0_saved[i]);
             }
@@ -4924,7 +5489,100 @@ impl MaterialDrawScope {
         false
     }
 
+    /// Restores 100% of D3D9 state modified by `apply_static_ffp_bypass` (VS, PS, VertexDeclaration
+    /// / FVF, TextureStageState 0..1, TextureCoordinatesScope, LIGHTING, COLORVERTEX).
+    unsafe fn restore_static_ffp_state(&mut self) {
+        if !self.ffp_bypass_applied {
+            return;
+        }
+        const S0_TYPES: [D3DTEXTURESTAGESTATETYPE; 6] = [
+            D3DTSS_COLOROP,
+            D3DTSS_COLORARG1,
+            D3DTSS_COLORARG2,
+            D3DTSS_ALPHAOP,
+            D3DTSS_ALPHAARG1,
+            D3DTSS_ALPHAARG2,
+        ];
+        const S1_TYPES: [D3DTEXTURESTAGESTATETYPE; 2] = [D3DTSS_COLOROP, D3DTSS_ALPHAOP];
+        if self.ffp_decl_changed {
+            if !self.ffp_orig_decl.is_null() {
+                dev_set_vertex_declaration(self.device, self.ffp_orig_decl);
+            } else if self.ffp_orig_fvf != 0 {
+                dev_set_fvf(self.device, self.ffp_orig_fvf);
+            }
+            com_release(self.ffp_orig_decl);
+            self.ffp_orig_decl = std::ptr::null_mut();
+            self.ffp_orig_fvf = 0;
+            self.ffp_decl_changed = false;
+        }
+        if self.ffp_coords_applied_here {
+            self.coordinates.restore();
+            self.ffp_coords_applied_here = false;
+        }
+        if self.ffp_colorvertex_changed {
+            dev_set_render_state(self.device, D3DRS_COLORVERTEX, self.ffp_colorvertex_saved);
+            self.ffp_colorvertex_changed = false;
+        }
+        if self.ffp_lighting_changed {
+            dev_set_render_state(self.device, D3DRS_LIGHTING, self.ffp_lighting_saved);
+            self.ffp_lighting_changed = false;
+        }
+        for i in 0..2 {
+            if (self.ffp_stage1_writes & (1u8 << i)) != 0 {
+                dev_set_texture_stage_state(self.device, 1, S1_TYPES[i], self.ffp_stage1_saved[i]);
+            }
+        }
+        for i in 0..6 {
+            if (self.ffp_stage0_writes & (1u8 << i)) != 0 {
+                dev_set_texture_stage_state(self.device, 0, S0_TYPES[i], self.ffp_stage0_saved[i]);
+            }
+        }
+        self.ffp_stage0_writes = 0;
+        self.ffp_stage1_writes = 0;
+        self.ffp_bypass_applied = false;
+        if self.shaders_changed {
+            dev_set_pixel_shader(self.device, self.original_ps);
+            if !self.original_vs.is_null() {
+                dev_set_vertex_shader(self.device, self.original_vs);
+            }
+            com_release(self.original_ps);
+            com_release(self.original_vs);
+            self.original_ps = std::ptr::null_mut();
+            self.original_vs = std::ptr::null_mut();
+            self.shaders_changed = false;
+        }
+    }
+
+    /// Reverts an already-applied `StaticFfpBypass` (`SetVertexShader(NULL)`) back to the draw's
+    /// original VS/PS + VertexDeclaration/FVF + FFP stage state BEFORE submitting
+    /// `DrawIndexedPrimitive`, e.g., if `VertexRangeGuard` altered draw bounds/buffers or could
+    /// not CPU-verify exact IB indices.
+    pub unsafe fn revert_static_ffp_bypass(&mut self) {
+        if !self.ffp_bypass_applied {
+            return;
+        }
+        self.restore_static_ffp_state();
+        let mut cur = SFFP_BYPASSED.load(Ordering::Relaxed);
+        while cur > 0 {
+            match SFFP_BYPASSED.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        record_static_ffp_reject(StaticFfpReject::UnverifiedRange);
+    }
+
     pub unsafe fn begin_facade_glow(&mut self) -> bool {
+        if self.facade_glow.is_some() && self.ffp_bypass_applied {
+            // Primary static draw has already completed; restore original VertexDeclaration and
+            // shaders cleanly before FacadeGlowDraw binds its overlay shader/state.
+            self.restore_static_ffp_state();
+        }
         let applied = self.facade_glow.as_mut().is_some_and(|fg| fg.begin());
         if CAPTURE_ACTIVE.load(Ordering::Relaxed) && self.facade_glow.is_some() {
             with_state(|st| {
@@ -5279,7 +5937,7 @@ impl MaterialDrawScope {
                 self.effect_factor_changed = false;
                 return;
             }
-            if opacity_factor.is_some() {
+            if opacity_factor.is_some() && !rgb_only {
                 values[3] = D3DTOP_MODULATE;
                 values[4] = D3DTA_TEXTURE;
                 values[5] = D3DTA_TFACTOR;
@@ -5410,38 +6068,7 @@ impl Drop for MaterialDrawScope {
             self.particle_blend = None;
             self.smoke = None;
             self.window_glow = None;
-            if self.ffp_bypass_applied {
-                const S0_TYPES: [D3DTEXTURESTAGESTATETYPE; 4] = [
-                    D3DTSS_COLOROP,
-                    D3DTSS_COLORARG1,
-                    D3DTSS_ALPHAOP,
-                    D3DTSS_ALPHAARG1,
-                ];
-                const S1_TYPES: [D3DTEXTURESTAGESTATETYPE; 2] = [D3DTSS_COLOROP, D3DTSS_ALPHAOP];
-                if self.ffp_lighting_changed {
-                    dev_set_render_state(self.device, D3DRS_LIGHTING, self.ffp_lighting_saved);
-                }
-                for i in 0..2 {
-                    if (self.ffp_stage1_writes & (1u8 << i)) != 0 {
-                        dev_set_texture_stage_state(
-                            self.device,
-                            1,
-                            S1_TYPES[i],
-                            self.ffp_stage1_saved[i],
-                        );
-                    }
-                }
-                for i in 0..4 {
-                    if (self.ffp_stage0_writes & (1u8 << i)) != 0 {
-                        dev_set_texture_stage_state(
-                            self.device,
-                            0,
-                            S0_TYPES[i],
-                            self.ffp_stage0_saved[i],
-                        );
-                    }
-                }
-            }
+            self.restore_static_ffp_state();
             if self.sprite_depth_changed {
                 dev_set_render_state(self.device, D3DRS_ZENABLE, self.sprite_z_enable);
                 dev_set_render_state(self.device, D3DRS_ZFUNC, self.sprite_z_func);

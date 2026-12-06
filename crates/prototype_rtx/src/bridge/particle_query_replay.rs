@@ -315,16 +315,74 @@ fn flush(device: *mut IDirect3DDevice9) {
                 STATS.failed += 1;
                 break;
             }
+            let use_vr_guard =
+                crate::bridge::vertex_range_guard::is_vertex_range_guard_initialized();
+            if use_vr_guard {
+                // StateBlock::Apply restores VB/IB/Decl directly on the D3D9 device bypassing
+                // Set* shadow hooks, so invalidate VertexRangeGuard's shadow state first.
+                crate::bridge::vertex_range_guard::invalidate_vertex_range_shadow_state();
+            }
             let hr = if e.indexed {
-                dev_draw_indexed_primitive(
-                    device,
-                    e.prim_type,
-                    e.base,
-                    e.minimum,
-                    e.vertices,
-                    e.start,
-                    e.primitives,
-                )
+                if use_vr_guard {
+                    let (vr_guard, plan) =
+                        crate::bridge::vertex_range_guard::VertexRangeGuard::prepare_indexed(
+                            device,
+                            true,
+                            0,
+                            0,
+                            e.prim_type,
+                            e.base,
+                            e.minimum,
+                            e.vertices,
+                            e.start,
+                            e.primitives,
+                        );
+                    if plan.skip {
+                        drop(vr_guard);
+                        STATS.invalidated += 1;
+                        continue;
+                    }
+                    let draw_hr = dev_draw_indexed_primitive(
+                        device,
+                        plan.prim_type,
+                        plan.base_vertex,
+                        plan.min_vertex,
+                        plan.num_vertices,
+                        plan.start_index,
+                        plan.prim_count,
+                    );
+                    drop(vr_guard);
+                    draw_hr
+                } else {
+                    dev_draw_indexed_primitive(
+                        device,
+                        e.prim_type,
+                        e.base,
+                        e.minimum,
+                        e.vertices,
+                        e.start,
+                        e.primitives,
+                    )
+                }
+            } else if use_vr_guard {
+                let (vr_guard, safe_prims) =
+                    crate::bridge::vertex_range_guard::VertexRangeGuard::prepare_non_indexed(
+                        device,
+                        true,
+                        0,
+                        0,
+                        e.prim_type,
+                        e.start,
+                        e.primitives,
+                    );
+                if safe_prims == 0 {
+                    drop(vr_guard);
+                    STATS.invalidated += 1;
+                    continue;
+                }
+                let draw_hr = dev_draw_primitive(device, e.prim_type, e.start, safe_prims);
+                drop(vr_guard);
+                draw_hr
             } else {
                 dev_draw_primitive(device, e.prim_type, e.start, e.primitives)
             };
@@ -570,6 +628,18 @@ pub unsafe fn queue_particle_query_replay(
         };
         valid = valid
             && particle_element_range(0, start as i64, element_count, index_bytes, ib_desc.size, &mut index_range);
+        if valid && crate::bridge::vertex_range_guard::is_vertex_range_guard_initialized() {
+            valid = crate::bridge::vertex_range_guard::verify_indexed_ib_slice_for_stream0(
+                e.ib,
+                prim_type,
+                base,
+                start,
+                primitives,
+                offset,
+                stride,
+                vb_desc.size,
+            );
+        }
     }
     if !valid {
         if STATS.discarded < 5 {

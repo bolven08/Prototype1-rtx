@@ -45,13 +45,17 @@ if not exist "%~dp0build-x86" mkdir "%~dp0build-x86"
 if not exist "%~dp0build-x64" mkdir "%~dp0build-x64"
 copy /y "%~dp0target\i686-pc-windows-msvc\release\prototype_rtx.dll" "%~dp0build-x86\prototype_rtx.asi" >nul
 if not "%errorlevel%"=="0" exit /b 1
-copy /y "%~dp0target\i686-pc-windows-msvc\release\prototype_rtx.pdb" "%~dp0build-x86\prototype_rtx.pdb" >nul
-if not "%errorlevel%"=="0" exit /b 1
+if exist "%~dp0target\i686-pc-windows-msvc\release\prototype_rtx.pdb" (
+    copy /y "%~dp0target\i686-pc-windows-msvc\release\prototype_rtx.pdb" "%~dp0build-x86\prototype_rtx.pdb" >nul
+    if not "%errorlevel%"=="0" exit /b 1
+) else if exist "%~dp0build-x86\prototype_rtx.pdb" (
+    del /q "%~dp0build-x86\prototype_rtx.pdb" >nul 2>&1
+)
 copy /y "%~dp0target\x86_64-pc-windows-msvc\release\prototype_sky_reader.exe" "%~dp0build-x64\prototype_sky_reader.exe" >nul
 if not "%errorlevel%"=="0" exit /b 1
 
 echo Build succeeded:
 echo   %~dp0build-x86\prototype_rtx.asi
-echo   %~dp0build-x86\prototype_rtx.pdb
+if exist "%~dp0build-x86\prototype_rtx.pdb" echo   %~dp0build-x86\prototype_rtx.pdb
 echo   %~dp0build-x64\prototype_sky_reader.exe
 exit /b 0

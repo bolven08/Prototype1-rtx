@@ -1,4 +1,6 @@
-use crate::bridge::vram_guard::{defer_com_release, DEFAULT_RETIRE_DELAY_FRAMES};
+use crate::bridge::vram_guard::{
+    defer_com_release, try_acquire_heavy_texture_budget, DEFAULT_RETIRE_DELAY_FRAMES,
+};
 use crate::ffi::d3d9::{
     com_add_ref, com_release, dev_create_texture, failed, res_get_type, tex_get_level_count,
     tex_get_level_desc, tex_lock_rect, tex_unlock_rect, D3DFMT_DXT3, D3DFMT_DXT5,
@@ -171,6 +173,11 @@ pub unsafe fn prepare_premultiplied_atlas(
         if bytes > MAX_BYTES.saturating_sub(used) {
             return std::ptr::null_mut();
         }
+        // Gate the 4096x4096 (22.37 MiB) allocation behind the global 1-op/frame budget and
+        // Device::Reset / camera_cut / 3D-entry cooldown so it never collides with DLFG startup.
+        if !try_acquire_heavy_texture_budget(frame) {
+            return std::ptr::null_mut();
+        }
         let e = &mut state.entries[idx];
         e.source = tex;
         com_add_ref(tex);
@@ -191,6 +198,7 @@ pub unsafe fn prepare_premultiplied_atlas(
         if !e.failed {
             e.bytes = bytes;
         }
+        state.worked_frame = frame;
         log_msg!(
             "[V28-ATLAS] begin {}x{} levels={} bytes={} srgb={} hr={:08X}\n",
             desc.width,
@@ -200,6 +208,8 @@ pub unsafe fn prepare_premultiplied_atlas(
             srgb as i32,
             hr as u32
         );
+        // Defer first UnlockRect chunk to the next frame so CreateTexture + upload never stack.
+        return std::ptr::null_mut();
     }
 
     let idx = found_idx.unwrap();
@@ -210,7 +220,7 @@ pub unsafe fn prepare_premultiplied_atlas(
     if state.entries[idx].ready {
         return state.entries[idx].result;
     }
-    if state.worked_frame == frame {
+    if state.worked_frame == frame || !try_acquire_heavy_texture_budget(frame) {
         return std::ptr::null_mut();
     }
     state.worked_frame = frame;

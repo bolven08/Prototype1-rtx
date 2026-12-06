@@ -1,3 +1,7 @@
+/// Virtual-key code for one-shot nearest-lights diagnostic dump (`F11`).
+/// Does not conflict with F6/F7/F8/F9/F10/Insert.
+pub const VK_LIGHT_DUMP_F11: u32 = 0x7A;
+
 #[inline]
 pub fn plugin_hotkey(action: u32, capture_key: u32) -> u32 {
     if action == 2 {

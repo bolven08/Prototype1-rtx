@@ -1,5 +1,5 @@
 use crate::bridge::render_performance::{FrameRegion, RenderFrameRegion};
-use crate::engine::identity::resolve_engine_layout;
+use crate::engine::identity::resolve_engine_identity;
 use crate::engine::visibility::publish_engine_visibility_eye;
 use crate::ffi::minhook::{MH_CreateHook, MH_EnableHook, MH_RemoveHook, MH_OK};
 use crate::ffi::seh::seh_try;
@@ -135,19 +135,22 @@ pub fn install_main_renderer_camera(engine: HMODULE) -> bool {
     if engine.is_null() {
         return false;
     }
-    let Some(layout) = resolve_engine_layout(engine) else {
+    let identity = resolve_engine_identity(engine);
+    let Some(mv) = identity.main_view else {
+        log_msg!(
+            "[V51-MAIN-VIEW] Main view offsets unavailable ({}); shader camera fallback active\n",
+            identity.main_view_status
+        );
         return false;
     };
     let base = engine as *const u8;
     unsafe {
-        let target = base.add(layout.main_view_rva) as *mut c_void;
-        if std::slice::from_raw_parts(target as *const u8, layout.main_view_bytes.len())
-            != layout.main_view_bytes
-            || std::slice::from_raw_parts(
-                base.add(layout.main_renderer_call_rva),
-                layout.main_renderer_call_bytes.len(),
-            ) != layout.main_renderer_call_bytes
-        {
+        let target = base.add(mv.main_view_rva) as *mut c_void;
+        if *base.add(mv.main_renderer_call_rva) != 0xE8 {
+            log_msg!(
+                "[V51-MAIN-VIEW] Main renderer call opcode mismatch at rva={:#X}; disabled\n",
+                mv.main_renderer_call_rva
+            );
             return false;
         }
         let mut orig: *mut c_void = std::ptr::null_mut();
@@ -156,6 +159,12 @@ pub fn install_main_renderer_camera(engine: HMODULE) -> bool {
         }
         ORIGINAL_RENDER_VIEW.store(orig, Ordering::Release);
         if MH_EnableHook(target) == MH_OK {
+            log_msg!(
+                "[V51-MAIN-VIEW] Hooked RenderMainView at {:p} (rva={:#X}, mode={})\n",
+                target,
+                mv.main_view_rva,
+                identity.mode.as_str()
+            );
             return true;
         }
         MH_RemoveHook(target);

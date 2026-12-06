@@ -4,6 +4,7 @@
 // Calling convention: `__stdcall` (`extern "system"` on x86/x64 Windows).
 
 use crate::engine::identity::RemixBridgeIdentity;
+use std::borrow::Cow;
 use std::ffi::{c_char, c_void};
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
@@ -289,6 +290,10 @@ pub type PfnInitializeLibrary = unsafe extern "system" fn(
     *const RemixApiInitializeLibraryInfo,
     *mut RemixApiInterface,
 ) -> RemixApiErrorCode;
+pub type PfnInitializeLibraryRaw = unsafe extern "system" fn(
+    *const RemixApiInitializeLibraryInfo,
+    *mut RemixApiInterfaceRaw,
+) -> RemixApiErrorCode;
 pub type PfnSetConfigVariable =
     unsafe extern "system" fn(*const c_char, *const c_char) -> RemixApiErrorCode;
 pub type PfnSetupCamera =
@@ -422,6 +427,81 @@ impl Default for RemixApiInterface {
     }
 }
 
+/// Oversized 64-slot receive buffer for `remixapi_InitializeLibrary`.
+/// Remix Plus v2.0.0 writes 41 pointer slots (164 B on x86), while GTA IV RTX Remix 1.8.0
+/// (xoxor4d fork) writes 46 pointer slots (184 B on x86, adding 5 retained-instance pointers at
+/// slots 41..45). Passing `RemixApiInterfaceRaw` prevents a 20-byte stack buffer overflow on
+/// forks whose `remixapi_Interface` table exceeds 41 slots.
+pub const REMIXAPI_INTERFACE_CORE_SLOTS: usize = 41;
+pub const REMIXAPI_INTERFACE_GTA4_SLOTS: usize = 46;
+pub const REMIXAPI_INTERFACE_RAW_SLOTS: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RemixApiInterfaceRaw {
+    pub slots: [*mut c_void; REMIXAPI_INTERFACE_RAW_SLOTS],
+}
+
+const _: () = assert!(
+    std::mem::size_of::<RemixApiInterfaceRaw>()
+        == REMIXAPI_INTERFACE_RAW_SLOTS * std::mem::size_of::<*mut c_void>()
+);
+const _: () = assert!(
+    std::mem::size_of::<RemixApiInterfaceRaw>() >= std::mem::size_of::<RemixApiInterface>()
+);
+
+impl Default for RemixApiInterfaceRaw {
+    fn default() -> Self {
+        Self {
+            slots: [std::ptr::null_mut(); REMIXAPI_INTERFACE_RAW_SLOTS],
+        }
+    }
+}
+
+impl RemixApiInterfaceRaw {
+    /// Extracts the standard 41-slot `RemixApiInterface` prefix safely.
+    pub fn to_interface(&self) -> RemixApiInterface {
+        let mut out = RemixApiInterface::default();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.slots.as_ptr().cast::<u8>(),
+                (&mut out as *mut RemixApiInterface).cast::<u8>(),
+                std::mem::size_of::<RemixApiInterface>(),
+            );
+        }
+        out
+    }
+
+    /// Detects the 5 extra retained-instance pointers written at slots `41..45` by GTA IV
+    /// RTX Remix 1.8.0 (xoxor4d fork) bridges (`rep movsd` of 46 dwords = 184 bytes).
+    pub fn has_gta4_retained_slots(&self) -> bool {
+        self.slots[REMIXAPI_INTERFACE_CORE_SLOTS..REMIXAPI_INTERFACE_GTA4_SLOTS]
+            .iter()
+            .filter(|p| !p.is_null())
+            .count()
+            >= 3
+    }
+}
+
+/// Formats a `remixapi_SetConfigVariable` value string for the active runtime's option layer model:
+/// - **RemixPlus 2.0+ / v1**: writes directly into the User Settings layer and does NOT parse a
+///   layer prefix -> returns `value` untouched.
+/// - **GTA IV RTX Remix 1.8.0 (xoxor4d fork)**: defaults to writing into Derived Settings
+///   (priority 6), which is shadowed by any persisted `user.conf` key (priority `0xFFFFFFFE`)
+///   unless `value` begins with `"user "` (stripped by the runtime before parsing).
+pub fn format_config_value_for_runtime(
+    value: &str,
+    needs_user_layer_prefix: bool,
+) -> Cow<'_, str> {
+    if !needs_user_layer_prefix {
+        return Cow::Borrowed(value);
+    }
+    if value.starts_with("user ") || value.starts_with("derived ") {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(format!("user {value}"))
+}
+
 /// Optional Remix Plus API 1.0.0 named exports probed dynamically via `GetProcAddress`.
 #[derive(Clone, Copy, Default)]
 pub struct RemixApiExtensions {
@@ -509,20 +589,27 @@ impl RemixApiExtensions {
 }
 
 /// Real runtime capability flags after probing both `RemixApiInterface` and named exports.
-/// Distinguishes genuine IPC implementations from known 32-bit bridge no-op stubs.
+/// Distinguishes genuine IPC implementations from known 32-bit bridge no-op stubs and tracks
+/// runtime-specific ABI differences (such as GTA IV RTX Remix 1.8.0's `"user "` config layer
+/// prefix).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RemixApiCapabilities {
     pub connected: bool,
     pub api_major: u16,
     pub api_minor: u32,
     pub api_patch: u16,
+    /// `true` when running on GTA IV RTX Remix Runtime 1.8.0 (xoxor4d fork) or a matching fork.
+    pub is_gta4_fork: bool,
+    /// `true` when `remixapi_SetConfigVariable` defaults to Derived Settings and requires a
+    /// `"user "` prefix on `value` to override persisted `user.conf` options.
+    pub needs_user_layer_prefix: bool,
     pub set_config: bool,
     pub set_game_value: bool,
     pub get_game_value: bool,
     pub create_light: bool,
     pub destroy_light: bool,
     pub draw_light_instance: bool,
-    /// `false` on the audited 32-bit v2.0.0 bridge (`RVA 0x673D0` is a warning-only no-op stub).
+    /// `false` on the audited 32-bit v2.0.0 and GTA IV 1.8.0 bridges (warning-only no-op stubs).
     pub update_light_definition_real: bool,
     pub setup_camera: bool,
     pub camera_cut_ext: bool,
@@ -542,15 +629,38 @@ impl RemixApiCapabilities {
         bridge: RemixBridgeIdentity,
         version: u64,
     ) -> Self {
+        Self::from_probed_with_raw_slots(api, ext, bridge, version, false)
+    }
+
+    pub fn from_probed_with_raw_slots(
+        api: &RemixApiInterface,
+        ext: &RemixApiExtensions,
+        bridge: RemixBridgeIdentity,
+        version: u64,
+        has_gta4_retained_slots: bool,
+    ) -> Self {
+        let is_gta4_fork = bridge == RemixBridgeIdentity::VerifiedGta4Fork
+            || (bridge == RemixBridgeIdentity::ExportFallback
+                && version == REMIXAPI_VERSION_LEGACY_0_1000_0
+                && (has_gta4_retained_slots
+                    || (api.setup_camera.is_some() && !ext.has_color_grade())));
         let is_known_32bit_stub_bridge = matches!(
             bridge,
-            RemixBridgeIdentity::VerifiedV1 | RemixBridgeIdentity::VerifiedV2
-        );
+            RemixBridgeIdentity::VerifiedV1
+                | RemixBridgeIdentity::VerifiedV2
+                | RemixBridgeIdentity::VerifiedGta4Fork
+        ) || is_gta4_fork;
+        // On GTA IV 1.8.0 (xoxor4d fork), `SetupCamera` clears `rtx.enableNearPlaneOverride` and
+        // ignores `RemixApiCameraInfoFrameEventsEXT`, producing FOV-change warnings; bypass it so
+        // GTA IV 1.8.0 uses the exact verified V51 D3D9 `SetTransform` camera path as RemixPlus 2.0.
+        let use_setup_camera = api.setup_camera.is_some() && !is_gta4_fork;
         Self {
             connected: api.set_config_variable.is_some(),
             api_major: ((version >> 48) & 0xFFFF) as u16,
             api_minor: ((version >> 16) & 0xFFFF_FFFF) as u32,
             api_patch: (version & 0xFFFF) as u16,
+            is_gta4_fork,
+            needs_user_layer_prefix: is_gta4_fork,
             set_config: api.set_config_variable.is_some(),
             set_game_value: api.set_game_value.is_some(),
             get_game_value: api.get_game_value.is_some(),
@@ -559,8 +669,8 @@ impl RemixApiCapabilities {
             draw_light_instance: api.draw_light_instance.is_some(),
             update_light_definition_real: api.update_light_definition.is_some()
                 && !is_known_32bit_stub_bridge,
-            setup_camera: api.setup_camera.is_some(),
-            camera_cut_ext: api.setup_camera.is_some(),
+            setup_camera: use_setup_camera,
+            camera_cut_ext: use_setup_camera,
             draw_instance: api.draw_instance.is_some(),
             retained: ext.has_retained_instances(),
             host_settings: ext.has_host_settings(),

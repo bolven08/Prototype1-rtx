@@ -27,7 +27,8 @@ use prototype_rtx::bridge::vertex_range_guard::{
 };
 use prototype_rtx::bridge::window_glow::{report_window_glow, reset_window_glow, WindowGlowDraw};
 use prototype_rtx::engine::identity::{
-    identify_remix_bridge, resolve_engine_layout, RemixBridgeIdentity, ENGINE_SHA256_18E4,
+    identify_remix_bridge, resolve_engine_identity, resolve_engine_identity_for_module,
+    resolve_engine_layout, EngineResolveMode, RemixBridgeIdentity, ENGINE_SHA256_18E4,
     ENGINE_SHA256_D331,
 };
 use prototype_rtx::ffi::remix_api::RemixApiExtensions;
@@ -501,6 +502,7 @@ fn smoke_atlas_and_blend_device() {
         }
 
         let atlas_state = snapshot_smoke_state(d);
+        prototype_rtx::bridge::vram_guard::clear_transition_cooldown_for_test();
         let mut premultiplied: *mut IDirect3DTexture9 = std::ptr::null_mut();
         for frame in 1..32u32 {
             if !premultiplied.is_null() {
@@ -1078,6 +1080,7 @@ fn facade_glow_device() {
     set_log_to_stdout(true);
     for lod in [false, true] {
         reset_facade_glow();
+        prototype_rtx::bridge::vram_guard::clear_transition_cooldown_for_test();
         let win = HiddenWindow::create(if lod { "FacadeLodTestRust" } else { "FacadeTestRust" }, 256, 256);
         unsafe {
             let (_api, device, _pp) = create_device(win.0, 256, 256, D3DFMT_X8R8G8B8, D3DFMT_D24S8, false);
@@ -1385,15 +1388,15 @@ fn facade_glow_device() {
                 let lit = probe(1.0, 0.4, 2, false);
                 let dark = probe(1.0, 0.0, 3, false);
                 assert!(!lit.is_null() && !dark.is_null() && lit.as_ptr() != dark.as_ptr());
-                // V59 caps cold facade mask builds at 2/frame to eliminate 13ms CPU spikes
+                // Unified heavy-texture throttle caps cold facade mask builds at 1/frame globally
                 // (1 already built above on frame 3 for `dark`).
-                let v1 = probe(1.0, 0.05, 3, false);
-                assert!(!v1.is_null(), "2nd cold variant within V59 2/frame budget");
                 assert!(
-                    probe(1.0, 0.10, 3, false).is_null(),
-                    "3rd cold variant in same frame must hit V59 2/frame budget cap"
+                    probe(1.0, 0.05, 3, false).is_null(),
+                    "2nd cold variant in same frame must hit global 1/frame heavy texture budget cap"
                 );
-                let off_mask = probe(0.0, 0.4, 4, false);
+                let v1 = probe(1.0, 0.05, 4, false);
+                assert!(!v1.is_null(), "Next frame must allow 1 new cold facade build");
+                let off_mask = probe(0.0, 0.4, 5, false);
                 assert!(!off_mask.is_null() && off_mask.as_ptr() != lit.as_ptr());
 
                 let mask_sum = |t: *mut IDirect3DBaseTexture9| -> u64 {
@@ -1426,6 +1429,7 @@ fn facade_glow_device() {
             }
             report_facade_glow();
             reset_facade_glow();
+        prototype_rtx::bridge::vram_guard::clear_transition_cooldown_for_test();
         }
     }
 }
@@ -1914,6 +1918,23 @@ fn live_engine_and_bridge_abi_verification() {
             "Unexpected verified engine sha256: {}",
             layout.sha256
         );
+        // Verify OnceLock caching (single SHA-256 pass, identical pointer across calls) AND
+        // verify forced live SignatureScan on the mapped HMODULE matches every single RVA of the KnownProfile!
+        let id1 = resolve_engine_identity(h_eng);
+        let id2 = resolve_engine_identity(h_eng);
+        assert!(std::ptr::eq(id1, id2), "resolve_engine_identity must cache in OnceLock");
+        assert_eq!(id1.mode, EngineResolveMode::KnownProfile);
+        assert_eq!(id1.sha256, layout.sha256);
+
+        let scanned = resolve_engine_identity_for_module(h_eng, true);
+        assert_eq!(scanned.mode, EngineResolveMode::SignatureScan);
+        assert_eq!(scanned.main_view_status, "ok");
+        assert_eq!(scanned.visibility_status, "ok");
+        assert_eq!(scanned.lights_status, "ok");
+        assert_eq!(scanned.main_view, id1.main_view);
+        assert_eq!(scanned.visibility, id1.visibility);
+        assert_eq!(scanned.lights, id1.lights);
+
         let base = h_eng as *const u8;
         let check = |rva: usize, expected: &[u8], name: &str| {
             let actual = std::slice::from_raw_parts(base.add(rva), expected.len());
@@ -1935,6 +1956,26 @@ fn live_engine_and_bridge_abi_verification() {
             &layout.collect_frame_lights_bytes,
             "collect_frame_lights",
         );
+        // Verify PE32 IAT parser locates prototypeenginef.dll's static d3d9.dll!Direct3DCreate9 import slot
+        // (and resolve_pe_iat_target safely rejects unbound IAT entries when mapped with DONT_RESOLVE_DLL_REFERENCES).
+        let iat_rva = prototype_rtx::policy::d3d9_hook_policy::resolve_pe_iat_slot_rva(
+            h_eng,
+            "d3d9.dll",
+            "Direct3DCreate9",
+        );
+        assert!(
+            iat_rva.is_some(),
+            "prototypeenginef.dll must statically import Direct3DCreate9 from d3d9.dll"
+        );
+        assert!(
+            prototype_rtx::policy::d3d9_hook_policy::resolve_pe_iat_target(
+                h_eng,
+                "d3d9.dll",
+                "Direct3DCreate9",
+            )
+            .is_none(),
+            "Unbound DONT_RESOLVE_DLL_REFERENCES IAT entry must not be treated as a live code pointer"
+        );
         FreeLibrary(h_eng);
 
         let br_c = std::ffi::CString::new(bridge_path).unwrap();
@@ -1943,16 +1984,107 @@ fn live_engine_and_bridge_abi_verification() {
             std::ptr::null_mut(),
             DONT_RESOLVE_DLL_REFERENCES,
         );
-        assert!(!h_br.is_null(), "Failed to map live Remix Plus v2 d3d9.dll");
-        assert_eq!(identify_remix_bridge(h_br), RemixBridgeIdentity::VerifiedV2);
+        assert!(!h_br.is_null(), "Failed to map live Remix d3d9.dll");
+        let live_id = identify_remix_bridge(h_br);
         let ext = RemixApiExtensions::probe(h_br);
-        assert!(ext.has_color_grade(), "32-bit Remix Plus v2 bridge must export remixapi_SetColorGrade");
-        assert!(ext.set_color_grade_preset.is_some());
-        assert!(ext.register_callbacks.is_some());
-        assert!(!ext.has_retained_instances(), "32-bit v2.0.0 bridge does not export retained instances");
-        assert!(!ext.has_host_settings(), "32-bit v2.0.0 bridge does not export host settings");
-        assert!(ext.get_memory_pressure.is_none(), "32-bit v2.0.0 bridge does not export GetMemoryPressure");
+        let (exp_c9, exp_c9_lookup) = prototype_rtx::policy::d3d9_hook_policy::resolve_pe_export_in_module(
+            h_br,
+            "Direct3DCreate9",
+        );
+        let (exp_c9ex, exp_c9ex_lookup) = prototype_rtx::policy::d3d9_hook_policy::resolve_pe_export_in_module(
+            h_br,
+            "Direct3DCreate9Ex",
+        );
+        assert!(exp_c9.is_some(), "PE export Direct3DCreate9 missing: {exp_c9_lookup:?}");
+        assert!(exp_c9ex.is_some(), "PE export Direct3DCreate9Ex missing: {exp_c9ex_lookup:?}");
+        match live_id {
+            RemixBridgeIdentity::VerifiedV2 => {
+                assert_eq!(
+                    exp_c9_lookup,
+                    prototype_rtx::policy::d3d9_hook_policy::PeExportLookup::Found { rva: 0x50940 }
+                );
+                assert_eq!(
+                    exp_c9ex_lookup,
+                    prototype_rtx::policy::d3d9_hook_policy::PeExportLookup::Found { rva: 0x50A20 }
+                );
+                assert!(
+                    ext.has_color_grade(),
+                    "32-bit Remix Plus v2 bridge must export remixapi_SetColorGrade"
+                );
+                assert!(ext.set_color_grade_preset.is_some());
+                assert!(ext.register_callbacks.is_some());
+                assert!(
+                    !ext.has_retained_instances(),
+                    "32-bit v2.0.0 bridge does not export retained instances"
+                );
+                assert!(
+                    !ext.has_host_settings(),
+                    "32-bit v2.0.0 bridge does not export host settings"
+                );
+                assert!(
+                    ext.get_memory_pressure.is_none(),
+                    "32-bit v2.0.0 bridge does not export GetMemoryPressure"
+                );
+            }
+            RemixBridgeIdentity::VerifiedGta4Fork => {
+                assert_eq!(
+                    exp_c9_lookup,
+                    prototype_rtx::policy::d3d9_hook_policy::PeExportLookup::Found { rva: 0x51460 }
+                );
+                assert_eq!(
+                    exp_c9ex_lookup,
+                    prototype_rtx::policy::d3d9_hook_policy::PeExportLookup::Found { rva: 0x51540 }
+                );
+                assert!(
+                    !ext.has_color_grade(),
+                    "GTA IV 1.8.0 bridge does not export remixapi_SetColorGrade"
+                );
+                assert!(!ext.has_retained_instances());
+                assert!(!ext.has_host_settings());
+                assert!(ext.get_memory_pressure.is_none());
+            }
+            other => panic!(
+                "Unexpected live Remix bridge identity at {bridge_path}: {other:?}"
+            ),
+        }
         FreeLibrary(h_br);
+
+        // Also verify the reference Remix Plus v2.0.0 bridge directly whenever extracted locally.
+        let rp2_ref_path = r"E:\prototype-rtx\out\remixplus-v2-extracted\game folder\d3d9.dll";
+        if std::path::Path::new(rp2_ref_path).exists() {
+            let rp2_c = std::ffi::CString::new(rp2_ref_path).unwrap();
+            let h_rp2 = LoadLibraryExA(
+                rp2_c.as_ptr() as *const u8,
+                std::ptr::null_mut(),
+                DONT_RESOLVE_DLL_REFERENCES,
+            );
+            assert!(!h_rp2.is_null(), "Failed to map reference Remix Plus v2 d3d9.dll");
+            assert_eq!(identify_remix_bridge(h_rp2), RemixBridgeIdentity::VerifiedV2);
+            let (_, rp2_c9) = prototype_rtx::policy::d3d9_hook_policy::resolve_pe_export_in_module(
+                h_rp2,
+                "Direct3DCreate9",
+            );
+            let (_, rp2_c9ex) = prototype_rtx::policy::d3d9_hook_policy::resolve_pe_export_in_module(
+                h_rp2,
+                "Direct3DCreate9Ex",
+            );
+            assert_eq!(
+                rp2_c9,
+                prototype_rtx::policy::d3d9_hook_policy::PeExportLookup::Found { rva: 0x50940 }
+            );
+            assert_eq!(
+                rp2_c9ex,
+                prototype_rtx::policy::d3d9_hook_policy::PeExportLookup::Found { rva: 0x50A20 }
+            );
+            let rp2_ext = RemixApiExtensions::probe(h_rp2);
+            assert!(rp2_ext.has_color_grade());
+            assert!(rp2_ext.set_color_grade_preset.is_some());
+            assert!(rp2_ext.register_callbacks.is_some());
+            assert!(!rp2_ext.has_retained_instances());
+            assert!(!rp2_ext.has_host_settings());
+            assert!(rp2_ext.get_memory_pressure.is_none());
+            FreeLibrary(h_rp2);
+        }
     }
 }
 
@@ -2058,16 +2190,32 @@ fn v60_static_ffp_bypass_two_stream_and_ttf_font_device() {
         assert!(succeeded(dev_set_stream_source(d, 1, vb1.as_ptr(), 0, std::mem::size_of::<S1>() as u32)));
         assert!(succeeded(dev_set_indices(d, ib.as_ptr())));
 
-        let (decl_opt, any_dyn) = inspect_bound_geometry_for_static_ffp(d);
-        let dinfo = decl_opt.expect("2-stream static decl must be inspected");
+        // Freshly written MANAGED buffers must stay guarded (dynamic) for STATIC_BUFFER_MIN_STABLE_FRAMES
+        // before entering FFP Static Bypass / Remix merged BLAS.
+        let fresh_insp = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        let dinfo = fresh_insp.decl.expect("2-stream static decl must be inspected");
         assert!(dinfo.has_ffp_position && dinfo.has_color0 && !dinfo.is_skinned);
         assert_eq!(dinfo.active_stream_mask, 0b11);
-        assert!(!any_dyn, "MANAGED static VB0/VB1/IB must not be marked dynamic");
+        assert!(
+            fresh_insp.any_buffer_dynamic,
+            "Freshly written MANAGED VB/IB must wait STATIC_BUFFER_MIN_STABLE_FRAMES before static FFP"
+        );
+        for _ in 0..prototype_rtx::policy::static_ffp_policy::STATIC_BUFFER_MIN_STABLE_FRAMES {
+            prototype_rtx::bridge::vertex_range_guard::vertex_range_guard_frame();
+        }
+        let stable_insp = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(stable_insp.decl.is_some());
+        assert!(
+            !stable_insp.any_buffer_dynamic
+                && stable_insp.ib_range_verified
+                && !stable_insp.clean_ffp_decl.is_null(),
+            "MANAGED static VB0/VB1/IB must pass and produce clean FFP decl after stability window"
+        );
 
         assert!(succeeded(dev_set_stream_source(d, 0, vb_dyn.as_ptr(), 0, std::mem::size_of::<S0>() as u32)));
-        let (decl_opt_dyn, is_dyn) = inspect_bound_geometry_for_static_ffp(d);
-        assert!(decl_opt_dyn.is_some());
-        assert!(is_dyn, "D3DUSAGE_DYNAMIC VB0 must be detected as dynamic");
+        let dyn_insp = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(dyn_insp.decl.is_some());
+        assert!(dyn_insp.any_buffer_dynamic, "D3DUSAGE_DYNAMIC VB0 must be detected as dynamic");
         assert!(succeeded(dev_set_stream_source(d, 0, vb0.as_ptr(), 0, std::mem::size_of::<S0>() as u32)));
 
         // 2. Render the 2-stream mesh under FFP Static Bypass (VS=NULL, PS=NULL, Stage0 SELECTARG1=TEXTURE)
@@ -2153,6 +2301,1238 @@ fn v60_static_ffp_bypass_two_stream_and_ttf_font_device() {
         decl.reset();
         reset_vertex_range_guard();
         assert!(succeeded(dev_reset(d, &mut pp)), "Device::Reset must succeed cleanly after V60 test");
+
+        shutdown_vertex_range_guard();
+        shutdown_particle_query_replay();
+        shutdown_submission_diagnostics();
+        shutdown_particle_probe();
+    }
+}
+
+#[test]
+fn v60_stability_guard_hardening_device() {
+    use prototype_rtx::bridge::particle_query_replay::{
+        reset_particle_query_replay, set_particle_query_replay_enabled,
+    };
+    use prototype_rtx::bridge::vertex_range_guard::inspect_bound_geometry_for_static_ffp;
+
+    set_log_to_stdout(true);
+    ensure_minhook();
+
+    let win = HiddenWindow::create("PrototypeV60StabilityGuardTest", 16, 16);
+    unsafe {
+        let (_api, device, mut pp) = create_device(win.0, 16, 16, D3DFMT_A8R8G8B8, 0, true);
+        let d = device.as_ptr();
+
+        // Pre-hook MANAGED IBs created BEFORE initialize_vertex_range_guard:
+        // (a) readable MANAGED IB -> should lazily scan global minmax once and pass StaticFfpBypass
+        // (b) WRITEONLY MANAGED IB -> unreadable, so has_minmax stays false and StaticFfpBypass rejects it
+        let valid_idx: [u16; 3] = [0, 1, 2];
+        let mut ib_pre_readable: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut ib_pre_writeonly: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, ib_pre_readable.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, ib_pre_writeonly.out_ptr(), std::ptr::null_mut()
+        )));
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(ib_lock(ib_pre_readable.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(valid_idx.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_pre_readable.as_ptr())));
+            assert!(succeeded(ib_lock(ib_pre_writeonly.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(valid_idx.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_pre_writeonly.as_ptr())));
+        }
+
+        assert!(initialize_particle_probe(d));
+        assert!(initialize_submission_diagnostics(d));
+        assert!(initialize_particle_query_replay(d));
+        assert!(initialize_vertex_range_guard(d));
+        set_particle_query_replay_enabled(true);
+        reset_particle_query_replay_stats_for_test();
+
+        let verts: [[f32; 4]; 3] = [
+            [-0.5, -0.5, 0.5, 1.0],
+            [0.5, -0.5, 0.5, 1.0],
+            [0.0, 0.5, 0.5, 1.0],
+        ];
+        let uvs: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+        let colors: [DWORD; 3] = [0xFFFF_FFFF; 3];
+
+        let mut vb0: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut vb1: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut vb2: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut ib_valid: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut ib_unwritten: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut ib_oob: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts) as u32, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb0.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&uvs) as u32, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb1.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&colors) as u32, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb2.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_valid.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_unwritten.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_oob.out_ptr(), std::ptr::null_mut()
+        )));
+
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb0.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&verts));
+            assert!(succeeded(vb_unlock(vb0.as_ptr())));
+
+            assert!(succeeded(vb_lock(vb1.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(uvs.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&uvs));
+            assert!(succeeded(vb_unlock(vb1.as_ptr())));
+
+            assert!(succeeded(vb_lock(vb2.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(colors.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&colors));
+            assert!(succeeded(vb_unlock(vb2.as_ptr())));
+
+            assert!(succeeded(ib_lock(ib_valid.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(valid_idx.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_valid.as_ptr())));
+
+            let oob_idx: [u16; 3] = [0, 1, 999];
+            assert!(succeeded(ib_lock(ib_oob.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(oob_idx.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_oob.as_ptr())));
+        }
+
+        let decl_3stream_elems = [
+            D3DVERTEXELEMENT9 { stream: 0, offset: 0, type_: D3DDECLTYPE_FLOAT4, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_POSITION, usage_index: 0 },
+            D3DVERTEXELEMENT9 { stream: 1, offset: 0, type_: D3DDECLTYPE_FLOAT2, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_TEXCOORD, usage_index: 0 },
+            D3DVERTEXELEMENT9 { stream: 2, offset: 0, type_: D3DDECLTYPE_UBYTE4N, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_COLOR, usage_index: 0 },
+            D3DDECL_END,
+        ];
+        let decl_pos_only_elems = [
+            D3DVERTEXELEMENT9 { stream: 0, offset: 0, type_: D3DDECLTYPE_FLOAT4, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_POSITION, usage_index: 0 },
+            D3DDECL_END,
+        ];
+        let mut decl_3stream: ComRef<IDirect3DVertexDeclaration9> = ComRef::null();
+        let mut decl_pos_only: ComRef<IDirect3DVertexDeclaration9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_declaration(d, decl_3stream_elems.as_ptr(), decl_3stream.out_ptr())));
+        assert!(succeeded(dev_create_vertex_declaration(d, decl_pos_only_elems.as_ptr(), decl_pos_only.out_ptr())));
+
+        assert!(succeeded(dev_set_vertex_declaration(d, decl_3stream.as_ptr())));
+        assert!(succeeded(dev_set_stream_source(d, 0, vb0.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_stream_source(d, 1, vb1.as_ptr(), 0, 8)));
+        assert!(succeeded(dev_set_stream_source(d, 2, vb2.as_ptr(), 0, 4)));
+        assert!(succeeded(dev_set_indices(d, ib_valid.as_ptr())));
+
+        for _ in 0..prototype_rtx::policy::static_ffp_policy::STATIC_BUFFER_MIN_STABLE_FRAMES {
+            prototype_rtx::bridge::vertex_range_guard::vertex_range_guard_frame();
+        }
+        let insp_stable = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            !insp_stable.any_buffer_dynamic && insp_stable.ib_range_verified,
+            "3-stream static mesh must pass after stability window"
+        );
+
+        // 1. Re-locking a previously stable/drawn MANAGED VB must immediately AND PERMANENTLY
+        //    exclude it from StaticFfpBypass so in-place mutated buffers never re-enter Remix merged BLAS!
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb0.as_ptr(), 0, 16, &mut p, 0)));
+            assert!(succeeded(vb_unlock(vb0.as_ptr())));
+        }
+        let insp_rewrite = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            insp_rewrite.any_buffer_mutated
+                && insp_rewrite.any_buffer_dynamic
+                && !insp_rewrite.ib_range_verified,
+            "Rewritten MANAGED VB must immediately flag any_buffer_mutated and reject StaticFfpBypass"
+        );
+        for _ in 0..(prototype_rtx::policy::static_ffp_policy::STATIC_BUFFER_MIN_STABLE_FRAMES * 2) {
+            prototype_rtx::bridge::vertex_range_guard::vertex_range_guard_frame();
+        }
+        let insp_still_mutated =
+            inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            insp_still_mutated.any_buffer_mutated
+                && insp_still_mutated.any_buffer_dynamic
+                && !insp_still_mutated.ib_range_verified,
+            "Rewritten MANAGED VB must stay PERMANENTLY excluded from StaticFfpBypass even after 2x stability window"
+        );
+
+        // Bind a fresh never-rewritten static MANAGED VB0 for the remaining checks in this test.
+        let mut vb0_fresh: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts) as u32, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb0_fresh.out_ptr(), std::ptr::null_mut()
+        )));
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb0_fresh.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&verts));
+            assert!(succeeded(vb_unlock(vb0_fresh.as_ptr())));
+        }
+        for _ in 0..prototype_rtx::policy::static_ffp_policy::STATIC_BUFFER_MIN_STABLE_FRAMES {
+            prototype_rtx::bridge::vertex_range_guard::vertex_range_guard_frame();
+        }
+        assert!(succeeded(dev_set_stream_source(d, 0, vb0_fresh.as_ptr(), 0, 16)));
+        let insp_fresh_ok =
+            inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            !insp_fresh_ok.any_buffer_mutated
+                && !insp_fresh_ok.any_buffer_dynamic
+                && insp_fresh_ok.ib_range_verified
+        );
+
+        // 2. Unbinding COLOR0 stream 2 must reject StaticFfpBypass as UnsupportedDecl (invalid_stream_layout, NOT dyn)!
+        assert!(succeeded(dev_set_stream_source(d, 2, std::ptr::null_mut(), 0, 0)));
+        let insp_unbound_s2 =
+            inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            insp_unbound_s2.invalid_stream_layout && !insp_unbound_s2.any_buffer_dynamic,
+            "Unbound COLOR0 stream 2 must flag invalid_stream_layout (decl), not dyn"
+        );
+        assert!(succeeded(dev_set_stream_source(d, 2, vb2.as_ptr(), 0, 4)));
+        let insp_rebound = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(!insp_rebound.any_buffer_dynamic && insp_rebound.ib_range_verified);
+
+        // 3. Unwritten post-hook IB (has_minmax == false) must reject StaticFfpBypass!
+        assert!(succeeded(dev_set_indices(d, ib_unwritten.as_ptr())));
+        let insp_unwritten = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            !insp_unwritten.ib_range_verified,
+            "Unverified IB without has_minmax must reject StaticFfpBypass"
+        );
+
+        // 4. Pre-hook unregistered IBs (both readable and WRITEONLY) MUST be strictly rejected
+        //    from StaticFfpBypass as UnverifiedRange (`unv`) and stay on the VS path!
+        assert!(succeeded(dev_set_indices(d, ib_pre_readable.as_ptr())));
+        let insp_pre_read = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            insp_pre_read.unregistered_buffer && !insp_pre_read.ib_range_verified,
+            "Unregistered pre-hook readable MANAGED IB must reject StaticFfpBypass as unregistered (unv)"
+        );
+        assert!(succeeded(dev_set_indices(d, ib_pre_writeonly.as_ptr())));
+        let insp_pre_wo = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            insp_pre_wo.unregistered_buffer && !insp_pre_wo.ib_range_verified,
+            "Unregistered pre-hook WRITEONLY MANAGED IB must reject StaticFfpBypass as unregistered (unv)"
+        );
+
+        // 5. Dynamic IB LRU mirror eviction (> 4 MiB total across 3 x 2 MiB dynamic IBs):
+        //    Without LRU eviction, the 3rd dynamic IB would never get a CPU mirror and could not be sanitized!
+        const TWO_MIB: u32 = 2 * 1024 * 1024;
+        let mut dyn_ib1: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut dyn_ib2: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut dyn_ib3: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        assert!(succeeded(dev_create_index_buffer(
+            d, TWO_MIB, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
+            dyn_ib1.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, TWO_MIB, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
+            dyn_ib2.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, TWO_MIB, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
+            dyn_ib3.out_ptr(), std::ptr::null_mut()
+        )));
+        let dyn_pair: [u16; 6] = [0, 1, 2, 0, 1, 999];
+        for (ib_ref, data) in [
+            (dyn_ib1.as_ptr(), &valid_idx[..]),
+            (dyn_ib2.as_ptr(), &valid_idx[..]),
+            (dyn_ib3.as_ptr(), &dyn_pair[..]),
+        ] {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            let bytes = (data.len() * 2) as u32;
+            assert!(succeeded(ib_lock(ib_ref, 0, bytes, &mut p, D3DLOCK_DISCARD)));
+            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, p as *mut u8, bytes as usize);
+            assert!(succeeded(ib_unlock(ib_ref)));
+        }
+        assert!(succeeded(dev_set_vertex_declaration(d, decl_pos_only.as_ptr())));
+        assert!(succeeded(dev_set_indices(d, dyn_ib3.as_ptr())));
+        {
+            let (g, plan) = VertexRangeGuard::prepare_indexed(d, true, 10, 10, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 2);
+            assert!(
+                !plan.skip && plan.prim_count == 1 && g.has_temporary_override(),
+                "3rd 2 MiB dynamic IB must evict LRU mirror and sanitize 1 OOB triangle; got skip={} prims={} override={}",
+                plan.skip,
+                plan.prim_count,
+                g.has_temporary_override()
+            );
+            drop(g);
+        }
+
+        // 6. particle_query_replay must reject indexed draws with OOB IB indices when VertexRangeGuard is active,
+        //    and replay valid draws cleanly through VertexRangeGuard!
+        let mut vb_part: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts) as u32, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
+            D3DPOOL_DEFAULT, vb_part.out_ptr(), std::ptr::null_mut()
+        )));
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb_part.as_ptr(), 0, 0, &mut p, D3DLOCK_DISCARD)));
+            std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&verts));
+            assert!(succeeded(vb_unlock(vb_part.as_ptr())));
+        }
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_part.as_ptr(), 0, 16)));
+        let mut query: ComRef<IDirect3DQuery9> = ComRef::null();
+        assert!(succeeded(dev_create_query(d, D3DQUERYTYPE_OCCLUSION, query.out_ptr())));
+        assert!(succeeded(dev_begin_scene(d)));
+        assert!(succeeded(query_issue(query.as_ptr(), D3DISSUE_BEGIN)));
+        assert!(succeeded(dev_set_indices(d, ib_oob.as_ptr())));
+        assert!(
+            !queue_particle_query_replay(d, D3DPT_TRIANGLELIST, true, 0, 0, 3, 0, 1),
+            "OOB IB indices must be rejected before queueing into particle_query_replay"
+        );
+        assert!(succeeded(dev_set_indices(d, ib_valid.as_ptr())));
+        assert!(
+            queue_particle_query_replay(d, D3DPT_TRIANGLELIST, true, 0, 0, 3, 0, 1),
+            "Valid IB indices must queue cleanly into particle_query_replay"
+        );
+        assert!(succeeded(query_issue(query.as_ptr(), D3DISSUE_END)));
+        assert!(succeeded(dev_end_scene(d)));
+        let rstats = get_particle_query_replay_stats();
+        assert_eq!(rstats.queued, 1);
+        assert_eq!(rstats.replayed, 1);
+        assert_eq!(rstats.failed, 0);
+
+        // Clean release + Device::Reset verification.
+        dev_set_indices(d, std::ptr::null_mut());
+        dev_set_stream_source(d, 0, std::ptr::null_mut(), 0, 0);
+        dev_set_stream_source(d, 1, std::ptr::null_mut(), 0, 0);
+        dev_set_stream_source(d, 2, std::ptr::null_mut(), 0, 0);
+        dev_set_vertex_declaration(d, std::ptr::null_mut());
+        query.reset();
+        vb_part.reset();
+        dyn_ib1.reset();
+        dyn_ib2.reset();
+        dyn_ib3.reset();
+        ib_pre_readable.reset();
+        ib_pre_writeonly.reset();
+        ib_valid.reset();
+        ib_unwritten.reset();
+        ib_oob.reset();
+        vb0_fresh.reset();
+        vb0.reset();
+        vb1.reset();
+        vb2.reset();
+        decl_3stream.reset();
+        decl_pos_only.reset();
+        reset_particle_query_replay();
+        reset_vertex_range_guard();
+        assert!(succeeded(dev_reset(d, &mut pp)), "Device::Reset must succeed cleanly after stability test");
+
+        shutdown_vertex_range_guard();
+        shutdown_particle_query_replay();
+        shutdown_submission_diagnostics();
+        shutdown_particle_probe();
+    }
+}
+
+#[test]
+fn v60_blas_pagefault_offset_partial_lock_and_pinning_reset_device() {
+    use prototype_rtx::bridge::vertex_range_guard::{
+        inspect_bound_geometry_for_static_ffp, vertex_range_guard_frame,
+    };
+    use prototype_rtx::bridge::vram_guard::{
+        flush_all_pinned_game_buffers, pinned_game_buffer_stats, pump_deferred_releases,
+        pump_pinned_game_buffers,
+    };
+    use prototype_rtx::policy::buffer_keepalive_policy::GAME_BUFFER_KEEPALIVE_FRAMES;
+    use prototype_rtx::policy::static_ffp_policy::STATIC_BUFFER_MIN_STABLE_FRAMES;
+
+    set_log_to_stdout(true);
+    ensure_minhook();
+
+    let win = HiddenWindow::create("PrototypeV60BlasPageFaultTest", 64, 64);
+    unsafe {
+        let (_api, device, mut pp) = create_device(win.0, 64, 64, D3DFMT_A8R8G8B8, 0, true);
+        let d = device.as_ptr();
+        assert!(initialize_vertex_range_guard(d));
+        set_vertex_range_guard_enabled(true);
+        flush_all_pinned_game_buffers();
+
+        // 1. Create test VBs and IBs:
+        //    - vb_pos: 4 vertices * 16 bytes = 64 bytes (for offset testing & valid triangle).
+        //    - vb_trunc: 80 bytes with stride=32 and FLOAT3 at offset 0 (2*32+12=76 <= 80, but 3*32=96 > 80).
+        //    - vb_default: D3DPOOL_DEFAULT dynamic VB to verify active keep-alive pinning across Device::Reset.
+        //    - ib_partial: 12-byte readable MANAGED IB populated via two partial Lock(6,6) and Lock(0,6) calls.
+        //      Previously, partial Lock(0,6) falsely set has_minmax=true with (0,2), poisoning FAST_PASS
+        //      so triangle 1's OOB index 999 slipped straight into DXVK-Remix buildBLAS!
+        //    - ib_valid: 6-byte MANAGED IB ([0, 1, 2]).
+        let mut vb_pos: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut vb_trunc: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut vb_default: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut ib_partial: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut ib_valid: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+
+        let verts4: [[f32; 4]; 4] = [
+            [-0.5, -0.5, 0.5, 1.0],
+            [0.5, -0.5, 0.5, 1.0],
+            [0.0, 0.5, 0.5, 1.0],
+            [0.2, 0.2, 0.5, 1.0],
+        ];
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts4) as u32, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb_pos.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, 80, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb_trunc.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts4) as u32, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0,
+            D3DPOOL_DEFAULT, vb_default.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 12, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, ib_partial.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_valid.out_ptr(), std::ptr::null_mut()
+        )));
+
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb_pos.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(verts4.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&verts4));
+            assert!(succeeded(vb_unlock(vb_pos.as_ptr())));
+
+            assert!(succeeded(vb_lock(vb_trunc.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::write_bytes(p as *mut u8, 0, 80);
+            assert!(succeeded(vb_unlock(vb_trunc.as_ptr())));
+
+            assert!(succeeded(vb_lock(vb_default.as_ptr(), 0, 0, &mut p, D3DLOCK_DISCARD)));
+            std::ptr::copy_nonoverlapping(verts4.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&verts4));
+            assert!(succeeded(vb_unlock(vb_default.as_ptr())));
+
+            let tri_ok: [u16; 3] = [0, 1, 2];
+            let tri_oob: [u16; 3] = [0, 1, 999];
+            assert!(succeeded(ib_lock(ib_valid.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(tri_ok.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_valid.as_ptr())));
+
+            // Partial write triangle 1 (OOB), then partial write triangle 0 (valid).
+            assert!(succeeded(ib_lock(ib_partial.as_ptr(), 6, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(tri_oob.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_partial.as_ptr())));
+
+            assert!(succeeded(ib_lock(ib_partial.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(tri_ok.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_partial.as_ptr())));
+        }
+
+        let decl_compact = [
+            D3DVERTEXELEMENT9 {
+                stream: 0,
+                offset: 0,
+                type_: D3DDECLTYPE_FLOAT3,
+                method: D3DDECLMETHOD_DEFAULT,
+                usage: D3DDECLUSAGE_POSITION,
+                usage_index: 0,
+            },
+            D3DVERTEXELEMENT9 {
+                stream: 0,
+                offset: 0,
+                type_: D3DDECLTYPE_FLOAT2,
+                method: D3DDECLMETHOD_DEFAULT,
+                usage: D3DDECLUSAGE_TEXCOORD,
+                usage_index: 0,
+            },
+            D3DDECL_END,
+        ];
+        let mut decl: ComRef<IDirect3DVertexDeclaration9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_declaration(d, decl_compact.as_ptr(), decl.out_ptr())));
+
+        assert!(succeeded(dev_set_vertex_declaration(d, decl.as_ptr())));
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_pos.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_indices(d, ib_valid.as_ptr())));
+
+        for _ in 0..STATIC_BUFFER_MIN_STABLE_FRAMES {
+            vertex_range_guard_frame();
+        }
+
+        // Baseline valid draw passes AND produces a sanitized clean FFP declaration.
+        let insp_ok = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 1, 0);
+        assert!(
+            !insp_ok.any_buffer_dynamic
+                && !insp_ok.any_stream_offset_nonzero
+                && insp_ok.ib_range_verified
+                && !insp_ok.clean_ffp_decl.is_null()
+        );
+
+        // Declared NumVertices exceeding vb_size (5 * 16 = 80 > 64) must fail StaticFfpBypass!
+        let insp_decl_oob = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 5, 0, 1, 0);
+        assert!(
+            !insp_decl_oob.ib_range_verified && insp_decl_oob.clean_ffp_decl.is_null(),
+            "Declared NumVertices overflowing vb_size must fail StaticFfpBypass"
+        );
+
+        // Shader declaration containing TANGENT (usage=6) on stream 0 + BINORMAL (usage=7) on
+        // UNBOUND stream 2 must synthesize a clean FFP decl stripped of TANGENT/BINORMAL so
+        // Vulkan Input Assembly never reads unbound stream 2!
+        let decl_with_tangent_elems = [
+            D3DVERTEXELEMENT9 { stream: 0, offset: 0, type_: D3DDECLTYPE_FLOAT3, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_POSITION, usage_index: 0 },
+            D3DVERTEXELEMENT9 { stream: 0, offset: 0, type_: D3DDECLTYPE_FLOAT2, method: D3DDECLMETHOD_DEFAULT, usage: D3DDECLUSAGE_TEXCOORD, usage_index: 0 },
+            D3DVERTEXELEMENT9 { stream: 0, offset: 0, type_: D3DDECLTYPE_FLOAT4, method: D3DDECLMETHOD_DEFAULT, usage: 6, usage_index: 0 }, // TANGENT
+            D3DVERTEXELEMENT9 { stream: 2, offset: 0, type_: D3DDECLTYPE_FLOAT3, method: D3DDECLMETHOD_DEFAULT, usage: 7, usage_index: 0 }, // BINORMAL on unbound stream 2
+            D3DDECL_END,
+        ];
+        let mut decl_tangent: ComRef<IDirect3DVertexDeclaration9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_declaration(d, decl_with_tangent_elems.as_ptr(), decl_tangent.out_ptr())));
+        assert!(succeeded(dev_set_vertex_declaration(d, decl_tangent.as_ptr())));
+        let insp_clean = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 1, 0);
+        assert!(
+            !insp_clean.any_buffer_dynamic
+                && insp_clean.ib_range_verified
+                && !insp_clean.clean_ffp_decl.is_null(),
+            "Stripped TANGENT/BINORMAL on unbound stream 2 must synthesize clean FFP decl"
+        );
+        let mut clean_readback = [D3DVERTEXELEMENT9::default(); MAXD3DDECLLENGTH + 1];
+        let mut clean_count = clean_readback.len() as u32;
+        assert!(succeeded(vdecl_get_declaration(insp_clean.clean_ffp_decl, clean_readback.as_mut_ptr(), &mut clean_count)));
+        // Clean decl has ONLY POSITION0, TEXCOORD0, D3DDECL_END (3 elements; TANGENT/BINORMAL stripped!).
+        assert_eq!(clean_count, 3);
+        assert_eq!(clean_readback[0].usage, D3DDECLUSAGE_POSITION);
+        assert_eq!(clean_readback[1].usage, D3DDECLUSAGE_TEXCOORD);
+        assert!(succeeded(dev_set_vertex_declaration(d, decl.as_ptr())));
+
+        // Nonzero BaseVertexIndex (positive or negative) must NOT verify for direct FFP BLAS submission.
+        let insp_bv = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 1, 0, 3, 0, 1, 0);
+        assert!(!insp_bv.ib_range_verified, "BaseVertexIndex != 0 must not verify for FFP BLAS");
+        let insp_bv_neg = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, -1, 0, 3, 0, 1, 0);
+        assert!(!insp_bv_neg.ib_range_verified, "BaseVertexIndex < 0 must not verify for FFP BLAS");
+
+        // Nonzero SetStreamSource offsetInBytes must set any_stream_offset_nonzero and reject FFP.
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_pos.as_ptr(), 16, 16)));
+        let insp_off = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            insp_off.any_stream_offset_nonzero && !insp_off.ib_range_verified,
+            "Nonzero stream offsetInBytes must be flagged and rejected for FFP BLAS"
+        );
+
+        // Truncated last-vertex stride (vb_trunc = 80 B, stride = 32 B, max_idx = 2 -> 96 B > 80 B)
+        // must fail strict FFP BLAS verification even though FLOAT3 ends at 76 B <= 80 B.
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_trunc.as_ptr(), 0, 32)));
+        let insp_trunc = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(
+            !insp_trunc.ib_range_verified,
+            "Truncated last-vertex stride must fail strict FFP BLAS bounds check"
+        );
+
+        // 2. Partial IB Lock regression test:
+        //    Bind vb_pos (4 verts) + ib_partial (tri 0 = [0,1,2], tri 1 = [0,1,999]).
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_pos.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_indices(d, ib_partial.as_ptr())));
+        let insp_part_oob = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 4, 3, 1, 0);
+        assert!(
+            !insp_part_oob.ib_range_verified,
+            "Partial IB Lock must NOT poison has_minmax; triangle 1 (idx 999) must fail FFP check"
+        );
+        {
+            let (g, plan) = VertexRangeGuard::prepare_indexed(
+                d, true, 1, 1, D3DPT_TRIANGLELIST, 0, 0, 4, 3, 1,
+            );
+            assert!(
+                plan.skip || g.has_temporary_override(),
+                "Partial IB Lock must NOT poison FAST_PASS; OOB triangle 1 must be skipped/sanitized"
+            );
+            drop(g);
+        }
+
+        // 2b. Transition cooldown + global 1/frame heavy-texture budget verification:
+        {
+            use prototype_rtx::bridge::vram_guard::{
+                clear_transition_cooldown_for_test, is_transition_cooldown_active,
+                tick_transition_cooldown, trigger_transition_cooldown,
+                try_acquire_heavy_texture_budget,
+            };
+            use prototype_rtx::policy::static_ffp_policy::STATIC_FFP_COOLDOWN_FRAMES;
+            clear_transition_cooldown_for_test();
+            trigger_transition_cooldown(STATIC_FFP_COOLDOWN_FRAMES);
+            assert!(is_transition_cooldown_active());
+            assert!(!try_acquire_heavy_texture_budget(100));
+            // Non-world frames keep cooldown armed; 5 world frames clear it.
+            tick_transition_cooldown(false);
+            assert!(is_transition_cooldown_active());
+            for _ in 0..(STATIC_FFP_COOLDOWN_FRAMES - 1) {
+                tick_transition_cooldown(true);
+                assert!(is_transition_cooldown_active());
+                assert!(!try_acquire_heavy_texture_budget(101));
+            }
+            tick_transition_cooldown(true);
+            assert!(!is_transition_cooldown_active());
+            // Once cooled down, strictly 1 heavy texture op per frame globally!
+            assert!(try_acquire_heavy_texture_budget(102));
+            assert!(!try_acquire_heavy_texture_budget(102));
+            assert!(try_acquire_heavy_texture_budget(103));
+            clear_transition_cooldown_for_test();
+        }
+        decl_tangent.reset();
+
+        // 3. Active game VB/IB keep-alive pinning + clean Device::Reset with D3DPOOL_DEFAULT VB:
+        flush_all_pinned_game_buffers();
+        assert_eq!(pinned_game_buffer_stats().count, 0);
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_default.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_indices(d, ib_valid.as_ptr())));
+        let pin_frame = 500u32;
+        pump_deferred_releases(pin_frame);
+        {
+            let (g, plan) = VertexRangeGuard::prepare_indexed(
+                d, true, 1, 1, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 1,
+            );
+            assert!(!plan.skip && g.is_exact_verified());
+            drop(g);
+        }
+        assert!(
+            pinned_game_buffer_stats().count >= 2,
+            "Active draw must pin both D3DPOOL_DEFAULT VB and MANAGED IB, got {}",
+            pinned_game_buffer_stats().count
+        );
+        // After 5 frames (< GAME_BUFFER_KEEPALIVE_FRAMES = 6), both must still be pinned.
+        assert_eq!(pump_pinned_game_buffers(pin_frame + GAME_BUFFER_KEEPALIVE_FRAMES - 1), 0);
+        assert!(pinned_game_buffer_stats().count >= 2);
+        // At +6 frames, both expire cleanly.
+        assert!(pump_pinned_game_buffers(pin_frame + GAME_BUFFER_KEEPALIVE_FRAMES) >= 2);
+        assert_eq!(pinned_game_buffer_stats().count, 0);
+
+        // Re-pin on a new frame, then DROP our own ComRef to `vb_default` (D3DPOOL_DEFAULT!) and
+        // `ib_valid` while pinned — proving `reset_vertex_range_guard()` flushes 100% of pins so
+        // `IDirect3DDevice9::Reset()` succeeds with zero leaked DEFAULT-pool references!
+        let pin_frame_2 = pin_frame + 10;
+        pump_deferred_releases(pin_frame_2);
+        {
+            let (g, plan) = VertexRangeGuard::prepare_indexed(
+                d, true, 1, 2, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 1,
+            );
+            assert!(!plan.skip);
+            drop(g);
+        }
+        assert!(pinned_game_buffer_stats().count >= 2);
+
+        dev_set_indices(d, std::ptr::null_mut());
+        dev_set_stream_source(d, 0, std::ptr::null_mut(), 0, 0);
+        dev_set_vertex_declaration(d, std::ptr::null_mut());
+        vb_default.reset();
+        ib_valid.reset();
+        ib_partial.reset();
+        vb_pos.reset();
+        vb_trunc.reset();
+        decl.reset();
+        // `vb_default` is STILL held alive exclusively by our pin until `reset_vertex_range_guard()`.
+        assert!(pinned_game_buffer_stats().count >= 2);
+        reset_vertex_range_guard();
+        assert_eq!(pinned_game_buffer_stats().count, 0);
+        assert!(
+            succeeded(dev_reset(d, &mut pp)),
+            "Device::Reset must succeed cleanly after flushing pinned D3DPOOL_DEFAULT game VBs"
+        );
+
+        shutdown_vertex_range_guard();
+    }
+}
+
+#[test]
+fn v60_permanent_lock_exclusion_slice_reject_and_counters_device() {
+    use prototype_rtx::bridge::vertex_range_guard::{
+        inspect_bound_geometry_for_static_ffp, vertex_range_guard_frame,
+    };
+    use prototype_rtx::policy::static_ffp_policy::{
+        evaluate_static_ffp_candidate, StaticFfpCandidate, StaticFfpReject,
+        STATIC_BUFFER_MIN_STABLE_FRAMES,
+    };
+
+    set_log_to_stdout(true);
+    ensure_minhook();
+
+    let win = HiddenWindow::create("PrototypeV60PermanentLockTest", 64, 64);
+    unsafe {
+        let (_api, device, mut pp) = create_device(win.0, 64, 64, D3DFMT_A8R8G8B8, 0, true);
+        let d = device.as_ptr();
+        assert!(initialize_particle_probe(d));
+        assert!(initialize_submission_diagnostics(d));
+        assert!(initialize_particle_query_replay(d));
+        assert!(initialize_vertex_range_guard(d));
+        set_vertex_range_guard_enabled(true);
+
+        // 6 vertices (stride 16B = 96B) so we can test:
+        // - valid shared-VB multi-submesh IB (tri0=[0,1,2], tri1=[3,4,5]; global_max=5 < 6) -> PASS
+        // - shared IB with OOB index beyond vb_size/stride (tri0=[0,1,2], tri1=[0,1,99]) -> slicePass ONLY, REJECT StaticFfpBypass!
+        // - in-place VB::Lock/Unlock on readable usage=0 MANAGED VB -> permanent MutatedBuffer exclusion
+        // - in-place IB::Lock/Unlock on drawn MANAGED IB -> permanent MutatedBuffer exclusion
+        // - unbound stream & non-4-byte-aligned stride -> UnsupportedDecl (decl), NOT DynamicBuffer!
+        let verts6: [[f32; 4]; 6] = [
+            [-0.5, -0.5, 0.5, 1.0],
+            [0.5, -0.5, 0.5, 1.0],
+            [0.0, 0.5, 0.5, 1.0],
+            [-0.4, -0.4, 0.5, 1.0],
+            [0.4, -0.4, 0.5, 1.0],
+            [0.0, 0.4, 0.5, 1.0],
+        ];
+        let mut vb_rw: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut vb_static: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut ib_shared_valid: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut ib_slice_oob: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut ib_mutated: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts6) as u32, 0, 0, D3DPOOL_MANAGED,
+            vb_rw.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts6) as u32, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb_static.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 12, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_shared_valid.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 12, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_slice_oob.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_mutated.out_ptr(), std::ptr::null_mut()
+        )));
+
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            for vb_ptr in [vb_rw.as_ptr(), vb_static.as_ptr()] {
+                assert!(succeeded(vb_lock(vb_ptr, 0, 0, &mut p, 0)));
+                std::ptr::copy_nonoverlapping(
+                    verts6.as_ptr() as *const u8,
+                    p as *mut u8,
+                    std::mem::size_of_val(&verts6),
+                );
+                assert!(succeeded(vb_unlock(vb_ptr)));
+            }
+            let valid_shared: [u16; 6] = [0, 1, 2, 3, 4, 5];
+            assert!(succeeded(ib_lock(ib_shared_valid.as_ptr(), 0, 12, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(valid_shared.as_ptr() as *const u8, p as *mut u8, 12);
+            assert!(succeeded(ib_unlock(ib_shared_valid.as_ptr())));
+
+            let oob_shared: [u16; 6] = [0, 1, 2, 0, 1, 99];
+            assert!(succeeded(ib_lock(ib_slice_oob.as_ptr(), 0, 12, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(oob_shared.as_ptr() as *const u8, p as *mut u8, 12);
+            assert!(succeeded(ib_unlock(ib_slice_oob.as_ptr())));
+
+            let tri0: [u16; 3] = [0, 1, 2];
+            assert!(succeeded(ib_lock(ib_mutated.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(tri0.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_mutated.as_ptr())));
+        }
+
+        let decl_elems = [
+            D3DVERTEXELEMENT9 {
+                stream: 0,
+                offset: 0,
+                type_: D3DDECLTYPE_FLOAT3,
+                method: D3DDECLMETHOD_DEFAULT,
+                usage: D3DDECLUSAGE_POSITION,
+                usage_index: 0,
+            },
+            D3DVERTEXELEMENT9 {
+                stream: 0,
+                offset: 0,
+                type_: D3DDECLTYPE_FLOAT2,
+                method: D3DDECLMETHOD_DEFAULT,
+                usage: D3DDECLUSAGE_TEXCOORD,
+                usage_index: 0,
+            },
+            D3DDECL_END,
+        ];
+        let mut decl: ComRef<IDirect3DVertexDeclaration9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_declaration(
+            d,
+            decl_elems.as_ptr(),
+            decl.out_ptr()
+        )));
+
+        assert!(succeeded(dev_set_vertex_declaration(d, decl.as_ptr())));
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_rw.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_indices(d, ib_mutated.as_ptr())));
+
+        for _ in 0..STATIC_BUFFER_MIN_STABLE_FRAMES {
+            vertex_range_guard_frame();
+        }
+
+        let eval_insp = |insp: prototype_rtx::bridge::vertex_range_guard::StaticFfpGeometryInspection| {
+            let cand = StaticFfpCandidate {
+                bypass_enabled: true,
+                in_cooldown: false,
+                world: true,
+                capturing: false,
+                indexed: true,
+                user_memory: false,
+                special_pass: false,
+                sky_or_backdrop: false,
+                non_scene_camera: false,
+                sky_depth_state: false,
+                non_2d_texture: false,
+                vs_hash: 0x1111_2222,
+                has_world_and_wvp: true,
+                alpha_blend_enabled: false,
+                texcoord_index: 0,
+                decl: insp.decl,
+                invalid_stream_layout: insp.invalid_stream_layout,
+                prim_type: D3DPT_TRIANGLELIST,
+                base_vertex: 0,
+                any_stream_offset_nonzero: insp.any_stream_offset_nonzero,
+                ib_range_verified: insp.ib_range_verified && !insp.clean_ffp_decl.is_null(),
+                any_buffer_mutated: insp.any_buffer_mutated,
+                any_buffer_dynamic: insp.any_buffer_dynamic,
+            };
+            evaluate_static_ffp_candidate(&cand, &[])
+        };
+
+        // 1. Baseline stable readable MANAGED VB (usage=0) + IB passes StaticFfpBypass.
+        let insp_ok = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(eval_insp(insp_ok), StaticFfpReject::None);
+
+        // 2. In-place Lock/Unlock on usage=0 MANAGED VB permanently taints it (MutatedBuffer forever).
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb_rw.as_ptr(), 0, 16, &mut p, 0)));
+            assert!(succeeded(vb_unlock(vb_rw.as_ptr())));
+        }
+        let insp_vb_mut = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(eval_insp(insp_vb_mut), StaticFfpReject::MutatedBuffer);
+        for _ in 0..(STATIC_BUFFER_MIN_STABLE_FRAMES * 2) {
+            vertex_range_guard_frame();
+        }
+        let insp_vb_mut_later =
+            inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(
+            eval_insp(insp_vb_mut_later),
+            StaticFfpReject::MutatedBuffer,
+            "Mutated usage=0 MANAGED VB must stay permanently excluded even after 2x stability window"
+        );
+
+        // 3. Switch to clean static VB and mutate IB in-place -> permanently MutatedBuffer forever!
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_static.as_ptr(), 0, 16)));
+        assert_eq!(
+            eval_insp(inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0)),
+            StaticFfpReject::None
+        );
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            let tri0: [u16; 3] = [0, 1, 2];
+            assert!(succeeded(ib_lock(ib_mutated.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(tri0.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_mutated.as_ptr())));
+        }
+        assert_eq!(
+            eval_insp(inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0)),
+            StaticFfpReject::MutatedBuffer
+        );
+        for _ in 0..(STATIC_BUFFER_MIN_STABLE_FRAMES * 2) {
+            vertex_range_guard_frame();
+        }
+        assert_eq!(
+            eval_insp(inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0)),
+            StaticFfpReject::MutatedBuffer,
+            "Mutated MANAGED IB must stay permanently excluded even after 2x stability window"
+        );
+
+        // 4. Shared IB with ALL indices in-bounds of bound VB (global_max=5 < 6) rendering sub-slice
+        //    [0..3) MUST pass StaticFfpBypass; shared IB with an OOB index elsewhere (global_max=99 >= 6)
+        //    MUST be rejected as UnverifiedRange (unv) AND flagged `used_slice_fallback()` on every call!
+        assert!(succeeded(dev_set_indices(d, ib_shared_valid.as_ptr())));
+        let insp_shared_ok =
+            inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(
+            eval_insp(insp_shared_ok),
+            StaticFfpReject::None,
+            "Shared IB whose global_max fits bound VB must still pass StaticFfpBypass"
+        );
+
+        assert!(succeeded(dev_set_indices(d, ib_slice_oob.as_ptr())));
+        let insp_slice_rej =
+            inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(
+            eval_insp(insp_slice_rej),
+            StaticFfpReject::UnverifiedRange,
+            "Shared IB whose global_max overflows bound VB (slicePass) must be rejected from StaticFfpBypass as unv"
+        );
+        for _ in 0..3 {
+            let (g, plan) = VertexRangeGuard::prepare_indexed(
+                d, true, 1, 1, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1,
+            );
+            assert!(
+                !plan.skip && g.used_slice_fallback(),
+                "slicePass draw must report used_slice_fallback() deterministically on every call"
+            );
+            drop(g);
+        }
+
+        // 5. Misaligned stride (14 B) & unbound stream must classify as UnsupportedDecl (decl), NOT dyn!
+        assert!(succeeded(dev_set_indices(d, ib_shared_valid.as_ptr())));
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_static.as_ptr(), 0, 14)));
+        let insp_bad_stride =
+            inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(
+            eval_insp(insp_bad_stride),
+            StaticFfpReject::UnsupportedDecl,
+            "Non-4-byte-aligned stride must map to UnsupportedDecl (decl), not DynamicBuffer"
+        );
+        assert!(succeeded(dev_set_stream_source(d, 0, std::ptr::null_mut(), 0, 0)));
+        let insp_null_vb =
+            inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(
+            eval_insp(insp_null_vb),
+            StaticFfpReject::UnsupportedDecl,
+            "Unbound active FFP stream must map to UnsupportedDecl (decl), not DynamicBuffer"
+        );
+
+        // Clean shutdown & Device::Reset verification.
+        dev_set_indices(d, std::ptr::null_mut());
+        dev_set_stream_source(d, 0, std::ptr::null_mut(), 0, 0);
+        dev_set_vertex_declaration(d, std::ptr::null_mut());
+        ib_shared_valid.reset();
+        ib_slice_oob.reset();
+        ib_mutated.reset();
+        vb_rw.reset();
+        vb_static.reset();
+        decl.reset();
+        reset_vertex_range_guard();
+        assert!(
+            succeeded(dev_reset(d, &mut pp)),
+            "Device::Reset must succeed cleanly after permanent Lock exclusion test"
+        );
+
+        shutdown_vertex_range_guard();
+        shutdown_particle_query_replay();
+        shutdown_submission_diagnostics();
+        shutdown_particle_probe();
+    }
+}
+
+#[test]
+fn v60_static_ffp_48frame_pinning_unregistered_and_default_lock_device() {
+    use prototype_rtx::bridge::vertex_range_guard::{
+        inspect_bound_geometry_for_static_ffp, vertex_range_guard_frame,
+    };
+    use prototype_rtx::bridge::vram_guard::{
+        flush_all_pinned_game_buffers, pinned_game_buffer_last_static_ffp_frame,
+        pinned_game_buffer_stats, pump_deferred_releases, pump_pinned_game_buffers,
+    };
+    use prototype_rtx::policy::buffer_keepalive_policy::STATIC_FFP_BUFFER_KEEPALIVE_FRAMES;
+    use prototype_rtx::policy::static_ffp_policy::{
+        evaluate_static_ffp_candidate, StaticFfpCandidate, StaticFfpReject,
+        STATIC_BUFFER_MIN_STABLE_FRAMES,
+    };
+
+    set_log_to_stdout(true);
+    ensure_minhook();
+
+    let win = HiddenWindow::create("PrototypeV60Pin48MutUnvTest", 64, 64);
+    unsafe {
+        let (_api, device, mut pp) = create_device(win.0, 64, 64, D3DFMT_A8R8G8B8, 0, true);
+        let d = device.as_ptr();
+
+        // Create pre-hook unregistered MANAGED VB and IB BEFORE initializing VertexRangeGuard.
+        let verts: [[f32; 4]; 3] = [
+            [-0.5, -0.5, 0.5, 1.0],
+            [0.5, -0.5, 0.5, 1.0],
+            [0.0, 0.5, 0.5, 1.0],
+        ];
+        let uvs: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+        let tri: [u16; 3] = [0, 1, 2];
+
+        let mut vb_unreg: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut ib_unreg: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts) as u32, 0, 0, D3DPOOL_MANAGED,
+            vb_unreg.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_unreg.out_ptr(), std::ptr::null_mut()
+        )));
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb_unreg.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&verts));
+            assert!(succeeded(vb_unlock(vb_unreg.as_ptr())));
+
+            assert!(succeeded(ib_lock(ib_unreg.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(tri.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_unreg.as_ptr())));
+        }
+
+        assert!(initialize_particle_probe(d));
+        assert!(initialize_submission_diagnostics(d));
+        assert!(initialize_particle_query_replay(d));
+        assert!(initialize_vertex_range_guard(d));
+        set_vertex_range_guard_enabled(true);
+        flush_all_pinned_game_buffers();
+
+        // Create registered MANAGED 2-stream static mesh + D3DPOOL_DEFAULT usage=0 VB.
+        let mut vb0_reg: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut vb1_reg: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        let mut ib_reg: ComRef<IDirect3DIndexBuffer9> = ComRef::null();
+        let mut vb_default_u0: ComRef<IDirect3DVertexBuffer9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts) as u32, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb0_reg.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&uvs) as u32, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+            vb1_reg.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_index_buffer(
+            d, 6, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+            ib_reg.out_ptr(), std::ptr::null_mut()
+        )));
+        assert!(succeeded(dev_create_vertex_buffer(
+            d, std::mem::size_of_val(&verts) as u32, 0, 0, D3DPOOL_DEFAULT,
+            vb_default_u0.out_ptr(), std::ptr::null_mut()
+        )));
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb0_reg.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&verts));
+            assert!(succeeded(vb_unlock(vb0_reg.as_ptr())));
+
+            assert!(succeeded(vb_lock(vb1_reg.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(uvs.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&uvs));
+            assert!(succeeded(vb_unlock(vb1_reg.as_ptr())));
+
+            assert!(succeeded(ib_lock(ib_reg.as_ptr(), 0, 6, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(tri.as_ptr() as *const u8, p as *mut u8, 6);
+            assert!(succeeded(ib_unlock(ib_reg.as_ptr())));
+
+            assert!(succeeded(vb_lock(vb_default_u0.as_ptr(), 0, 0, &mut p, 0)));
+            std::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, p as *mut u8, std::mem::size_of_val(&verts));
+            assert!(succeeded(vb_unlock(vb_default_u0.as_ptr())));
+        }
+
+        let decl_elems = [
+            D3DVERTEXELEMENT9 {
+                stream: 0,
+                offset: 0,
+                type_: D3DDECLTYPE_FLOAT4,
+                method: D3DDECLMETHOD_DEFAULT,
+                usage: D3DDECLUSAGE_POSITION,
+                usage_index: 0,
+            },
+            D3DVERTEXELEMENT9 {
+                stream: 1,
+                offset: 0,
+                type_: D3DDECLTYPE_FLOAT2,
+                method: D3DDECLMETHOD_DEFAULT,
+                usage: D3DDECLUSAGE_TEXCOORD,
+                usage_index: 0,
+            },
+            D3DDECL_END,
+        ];
+        let mut decl: ComRef<IDirect3DVertexDeclaration9> = ComRef::null();
+        assert!(succeeded(dev_create_vertex_declaration(
+            d,
+            decl_elems.as_ptr(),
+            decl.out_ptr()
+        )));
+
+        let eval_insp = |insp: prototype_rtx::bridge::vertex_range_guard::StaticFfpGeometryInspection| {
+            let cand = StaticFfpCandidate {
+                bypass_enabled: true,
+                in_cooldown: false,
+                world: true,
+                capturing: false,
+                indexed: true,
+                user_memory: false,
+                special_pass: false,
+                sky_or_backdrop: false,
+                non_scene_camera: false,
+                sky_depth_state: false,
+                non_2d_texture: false,
+                vs_hash: 0xABCD_1234,
+                has_world_and_wvp: true,
+                alpha_blend_enabled: false,
+                texcoord_index: 0,
+                decl: insp.decl,
+                invalid_stream_layout: insp.invalid_stream_layout,
+                prim_type: D3DPT_TRIANGLELIST,
+                base_vertex: 0,
+                any_stream_offset_nonzero: insp.any_stream_offset_nonzero,
+                ib_range_verified: !insp.unregistered_buffer
+                    && insp.pinned_for_static_ffp
+                    && insp.ib_range_verified
+                    && !insp.clean_ffp_decl.is_null(),
+                any_buffer_mutated: insp.any_buffer_mutated,
+                any_buffer_dynamic: insp.any_buffer_dynamic,
+            };
+            evaluate_static_ffp_candidate(&cand, &[])
+        };
+
+        for _ in 0..STATIC_BUFFER_MIN_STABLE_FRAMES {
+            vertex_range_guard_frame();
+        }
+
+        // === TEST A: Unregistered VB and unregistered IB MUST reject as `unv` (UnverifiedRange) ===
+        // Even AFTER `prepare_indexed` lazily inspects them via GetDesc!
+        assert!(succeeded(dev_set_vertex_declaration(d, decl.as_ptr())));
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_unreg.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_stream_source(d, 1, vb1_reg.as_ptr(), 0, 8)));
+        assert!(succeeded(dev_set_indices(d, ib_reg.as_ptr())));
+        {
+            let (g, plan) = VertexRangeGuard::prepare_indexed(d, true, 1, 1, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
+            assert!(!plan.skip);
+            drop(g);
+        }
+        let insp_unreg_vb = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(insp_unreg_vb.unregistered_buffer);
+        assert_eq!(
+            eval_insp(insp_unreg_vb),
+            StaticFfpReject::UnverifiedRange,
+            "Unregistered VB must reject StaticFfpBypass as UnverifiedRange (unv)"
+        );
+
+        assert!(succeeded(dev_set_stream_source(d, 0, vb0_reg.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_indices(d, ib_unreg.as_ptr())));
+        {
+            let (g, plan) = VertexRangeGuard::prepare_indexed(d, true, 1, 2, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
+            assert!(!plan.skip);
+            drop(g);
+        }
+        let insp_unreg_ib = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(insp_unreg_ib.unregistered_buffer);
+        assert_eq!(
+            eval_insp(insp_unreg_ib),
+            StaticFfpReject::UnverifiedRange,
+            "Unregistered IB must reject StaticFfpBypass as UnverifiedRange (unv)"
+        );
+
+        // === TEST B: D3DPOOL_DEFAULT usage=0 VB Lock after first draw MUST permanently mark `mut` ===
+        assert!(succeeded(dev_set_stream_source(d, 0, vb_default_u0.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_indices(d, ib_reg.as_ptr())));
+        // First inspection marks `ever_drawn = true`; before any post-draw lock it classifies as DynamicBuffer.
+        let insp_def_first = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(eval_insp(insp_def_first), StaticFfpReject::DynamicBuffer);
+        assert!(!insp_def_first.any_buffer_mutated);
+        // Lock without D3DLOCK_READONLY after first draw -> MUST trigger hook and permanently mark `mut`!
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb_default_u0.as_ptr(), 0, 16, &mut p, 0)));
+            assert!(succeeded(vb_unlock(vb_default_u0.as_ptr())));
+        }
+        let insp_def_mut = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert!(insp_def_mut.any_buffer_mutated);
+        assert_eq!(
+            eval_insp(insp_def_mut),
+            StaticFfpReject::MutatedBuffer,
+            "D3DPOOL_DEFAULT usage=0 VB locked after first draw must permanently classify as MutatedBuffer (mut)"
+        );
+
+        // === TEST C: READONLY lock on stable MANAGED VB must NOT taint as `mut` ===
+        assert!(succeeded(dev_set_stream_source(d, 0, vb0_reg.as_ptr(), 0, 16)));
+        assert!(succeeded(dev_set_stream_source(d, 1, vb1_reg.as_ptr(), 0, 8)));
+        assert!(succeeded(dev_set_indices(d, ib_reg.as_ptr())));
+        assert_eq!(
+            eval_insp(inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0)),
+            StaticFfpReject::None
+        );
+        {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert!(succeeded(vb_lock(vb0_reg.as_ptr(), 0, 16, &mut p, D3DLOCK_READONLY)));
+            assert!(succeeded(vb_unlock(vb0_reg.as_ptr())));
+        }
+        assert_eq!(
+            eval_insp(inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0)),
+            StaticFfpReject::None,
+            "D3DLOCK_READONLY must NOT taint a static MANAGED VB as mutated"
+        );
+
+        // === TEST D: 48-frame deferred release for BOTH VB0, VB1, and IB + per-frame `last_static_ffp_frame` refresh ===
+        flush_all_pinned_game_buffers();
+        let f0 = 10_000u32;
+        pump_deferred_releases(f0);
+        // Simulate prepare_indexed (non-FFP pin) followed on the SAME frame by StaticFfpBypass!
+        {
+            let (g, plan) = VertexRangeGuard::prepare_indexed(d, true, 1, 3, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1);
+            assert!(!plan.skip);
+            drop(g);
+        }
+        let insp_f0 = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(eval_insp(insp_f0), StaticFfpReject::None);
+        assert!(insp_f0.pinned_for_static_ffp);
+        let ib_addr = ib_reg.as_ptr() as usize;
+        let vb0_addr = vb0_reg.as_ptr() as usize;
+        let vb1_addr = vb1_reg.as_ptr() as usize;
+        assert_eq!(pinned_game_buffer_last_static_ffp_frame(ib_addr), Some(f0));
+        assert_eq!(pinned_game_buffer_last_static_ffp_frame(vb0_addr), Some(f0));
+        assert_eq!(pinned_game_buffer_last_static_ffp_frame(vb1_addr), Some(f0));
+        let st_f0 = pinned_game_buffer_stats();
+        assert_eq!(st_f0.vb_count, 2);
+        assert_eq!(st_f0.ib_count, 1);
+        assert_eq!(st_f0.static_ffp_vb_count, 2);
+        assert_eq!(st_f0.static_ffp_ib_count, 1);
+
+        // Advance 20 frames and submit another StaticFfpBypass inspection -> MUST refresh `last_static_ffp_frame` to f1!
+        let f1 = f0 + 20;
+        pump_deferred_releases(f1);
+        let insp_f1 = inspect_bound_geometry_for_static_ffp(d, D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1, 0);
+        assert_eq!(eval_insp(insp_f1), StaticFfpReject::None);
+        assert_eq!(pinned_game_buffer_last_static_ffp_frame(ib_addr), Some(f1));
+        assert_eq!(pinned_game_buffer_last_static_ffp_frame(vb0_addr), Some(f1));
+        assert_eq!(pinned_game_buffer_last_static_ffp_frame(vb1_addr), Some(f1));
+
+        // Unbind and drop our own COM references (simulating sector unload immediately after Present).
+        dev_set_indices(d, std::ptr::null_mut());
+        dev_set_stream_source(d, 0, std::ptr::null_mut(), 0, 0);
+        dev_set_stream_source(d, 1, std::ptr::null_mut(), 0, 0);
+        dev_set_vertex_declaration(d, std::ptr::null_mut());
+        vb0_reg.reset();
+        vb1_reg.reset();
+        ib_reg.reset();
+
+        // Before `f1 + 48`, ZERO buffers may be released!
+        let rel_before = pinned_game_buffer_stats();
+        for f in (f1 + 1)..(f1 + STATIC_FFP_BUFFER_KEEPALIVE_FRAMES) {
+            assert_eq!(
+                pump_pinned_game_buffers(f),
+                0,
+                "StaticFfpBypass VB/IB must NOT release early at frame {f} (last_static_ffp_frame={f1})"
+            );
+        }
+        assert_eq!(pinned_game_buffer_stats().vb_count, 2);
+        assert_eq!(pinned_game_buffer_stats().ib_count, 1);
+
+        // At `f1 + 48`, all 3 buffers (2 VBs + 1 IB) expire and release cleanly!
+        let released = pump_pinned_game_buffers(f1 + STATIC_FFP_BUFFER_KEEPALIVE_FRAMES);
+        assert_eq!(released, 3);
+        let st_after = pinned_game_buffer_stats();
+        assert_eq!(st_after.vb_count, 0);
+        assert_eq!(st_after.ib_count, 0);
+        assert_eq!(st_after.vb_released, rel_before.vb_released + 2);
+        assert_eq!(st_after.ib_released, rel_before.ib_released + 1);
+
+        // Clean shutdown & Device::Reset verification.
+        vb_default_u0.reset();
+        vb_unreg.reset();
+        ib_unreg.reset();
+        decl.reset();
+        reset_vertex_range_guard();
+        assert!(
+            succeeded(dev_reset(d, &mut pp)),
+            "Device::Reset must succeed cleanly after 48-frame retention + mut/unv test"
+        );
 
         shutdown_vertex_range_guard();
         shutdown_particle_query_replay();

@@ -223,6 +223,141 @@ pub fn check_remix_v2_vertex_range(
     }
 }
 
+/// Stricter bounds check for direct GPU FFP `merged BLAS` / `buildBLAS` (`StaticFfpBypass`).
+/// In addition to Remix Plus v2's element-span check, requires every active stream & element to:
+/// - have nonzero 4-byte-aligned `stride` and 4-byte-aligned `offset`
+/// - satisfy `el.offset + el.elem_size <= stream.stride` for every consumed FFP element
+/// - keep the ENTIRE last vertex stride `[offset + last_vertex * stride .. offset + (last_vertex + 1) * stride]`
+///   strictly inside `vb_size`, preventing vectorized 16-byte loads in NVIDIA's `ray_tracing_01`
+///   driver shader from stepping across a 64 KiB VRAM chunk boundary.
+pub fn check_strict_ffp_blas_bounds(
+    elements: &[CheckedDeclElement],
+    texcoord_index: u8,
+    active_stream_mask: u16,
+    streams: &[BoundStreamInfo; 16],
+    base_vertex: i32,
+    min_index: u32,
+    max_index: u32,
+) -> bool {
+    if active_stream_mask == 0 || max_index < min_index || base_vertex < 0 {
+        return false;
+    }
+    let first_v = (base_vertex as i64) + (min_index as i64);
+    let last_v = (base_vertex as i64) + (max_index as i64);
+    if first_v < 0 || last_v < first_v {
+        return false;
+    }
+    for el in elements {
+        if !is_checked_rtx_usage(el.usage, el.usage_index, texcoord_index) {
+            continue;
+        }
+        if el.stream >= 16 {
+            return false;
+        }
+        let st = streams[el.stream as usize];
+        if !st.bound || st.stride == 0 {
+            return false;
+        }
+        let elem_end = (el.offset as u32).saturating_add(el.elem_size as u32);
+        if elem_end > st.stride {
+            return false;
+        }
+    }
+    let vc = max_index.saturating_sub(min_index).saturating_add(1);
+    if !matches!(
+        check_remix_v2_vertex_range(elements, texcoord_index, streams, first_v, vc),
+        VertexRangeCheck::Pass
+    ) {
+        return false;
+    }
+
+    let mut mask = active_stream_mask;
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let st = streams[s];
+        if !st.bound || st.vb_size == 0 || st.stride == 0 || (st.stride & 3) != 0 || (st.offset & 3) != 0 {
+            return false;
+        }
+        let Some(full_last_vertex_end) = (last_v + 1)
+            .checked_mul(st.stride as i64)
+            .and_then(|n| n.checked_add(st.offset as i64))
+        else {
+            return false;
+        };
+        if full_last_vertex_end > st.vb_size as i64 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Hard `DrawIndexedPrimitive` declared-range bounds validator before enabling `StaticFfpBypass`:
+/// - rejects negative `base_vertex`, zero `num_vertices`, zero `prim_count`, or invalid `index_size`
+/// - verifies `(StartIndex + PrimitiveCount * 3) * index_size <= ib_size`
+/// - verifies `stream.offset + (BaseVertexIndex + MinVertexIndex + NumVertices) * stream.stride <= stream.vb_size`
+///   for EVERY active FFP stream, ensuring DXVK/Remix cannot compute an OOB vertex upload/BLAS slice
+///   from Prototype's declared `MinVertexIndex`/`NumVertices` arguments.
+#[allow(clippy::too_many_arguments)]
+pub fn check_declared_indexed_ffp_bounds(
+    active_stream_mask: u16,
+    streams: &[BoundStreamInfo; 16],
+    base_vertex: i32,
+    min_vertex: u32,
+    num_vertices: u32,
+    start_index: u32,
+    prim_count: u32,
+    ib_size: u32,
+    index_size: u32,
+) -> bool {
+    if active_stream_mask == 0
+        || base_vertex < 0
+        || num_vertices == 0
+        || prim_count == 0
+        || (index_size != 2 && index_size != 4)
+    {
+        return false;
+    }
+    let Some(req_ib_bytes) = (prim_count as u64)
+        .checked_mul(3)
+        .and_then(|idx| idx.checked_add(start_index as u64))
+        .and_then(|tot| tot.checked_mul(index_size as u64))
+    else {
+        return false;
+    };
+    if req_ib_bytes > ib_size as u64 {
+        return false;
+    }
+    let Some(declared_vertex_end) = (base_vertex as i64)
+        .checked_add(min_vertex as i64)
+        .and_then(|v| v.checked_add(num_vertices as i64))
+    else {
+        return false;
+    };
+    if declared_vertex_end <= 0 {
+        return false;
+    }
+    let mut mask = active_stream_mask;
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let st = streams[s];
+        if !st.bound || st.vb_size == 0 || st.stride == 0 || (st.stride & 3) != 0 || (st.offset & 3) != 0 {
+            return false;
+        }
+        let Some(req_vb_bytes) = declared_vertex_end
+            .checked_mul(st.stride as i64)
+            .and_then(|n| n.checked_add(st.offset as i64))
+        else {
+            return false;
+        };
+        if req_vb_bytes > st.vb_size as i64 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Computes the minimum `vb_size` (rounded up to a 16-byte boundary, capped at
 /// `MAX_PADDED_STREAM_BYTES`) required for `stream_idx` to pass Remix Plus v2's
 /// `vertexRange` check for `(first_vertex, vertex_count)`.
@@ -803,4 +938,40 @@ impl FastPassCache {
             s.occupied = false;
         }
     }
+}
+
+/// Selects the least-recently-used mirror keys to evict from a bounded dynamic IB CPU mirror cache
+/// so a new `needed_bytes` mirror fits within `budget_bytes`.
+///
+/// Each item in `entries` is `(ib_key, mirrored_bytes, last_touch_seq)`. `exclude_key` is never
+/// selected. Returns `None` if `needed_bytes > budget_bytes` (cannot ever fit).
+pub fn select_dynamic_ib_lru_victims(
+    entries: &[(usize, usize, u64)],
+    exclude_key: usize,
+    current_total: usize,
+    needed_bytes: usize,
+    budget_bytes: usize,
+) -> Option<Vec<usize>> {
+    if needed_bytes > budget_bytes {
+        return None;
+    }
+    if current_total.saturating_add(needed_bytes) <= budget_bytes {
+        return Some(Vec::new());
+    }
+    let mut candidates: Vec<(usize, usize, u64)> = entries
+        .iter()
+        .copied()
+        .filter(|&(k, bytes, _)| k != exclude_key && bytes > 0)
+        .collect();
+    candidates.sort_by_key(|&(_, _, touch)| touch);
+    let mut total = current_total;
+    let mut victims = Vec::new();
+    for (k, bytes, _) in candidates {
+        if total.saturating_add(needed_bytes) <= budget_bytes {
+            break;
+        }
+        victims.push(k);
+        total = total.saturating_sub(bytes);
+    }
+    Some(victims)
 }

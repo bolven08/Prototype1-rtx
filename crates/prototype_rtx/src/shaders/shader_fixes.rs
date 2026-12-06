@@ -310,7 +310,52 @@ pub fn pack_vehicle_paint(rgba: &[f32], packed: &mut DWORD) -> bool {
 
 #[inline]
 pub fn is_vehicle_glass_pair(ps: u64, vs: u64) -> bool {
-    ps == 0x9ACDD5C82A8C03CE && vs == 0x569AA5D7D2C6048B
+    vehicle_glass_registers(ps, vs).is_some()
+}
+
+/// Returns `(color_reg, opacity_reg, lod_reg)` for verified vehicle/helicopter cockpit glass pairs.
+#[inline]
+pub fn vehicle_glass_registers(ps: u64, vs: u64) -> Option<(u32, u32, u32)> {
+    if ps == 0x9ACDD5C82A8C03CE && vs == 0x569AA5D7D2C6048B {
+        return Some((50, 78, 68));
+    }
+    if ps == 0x75179F770E169287 && vs == 0xF644E22BCABB85DA {
+        return Some((48, 68, 66));
+    }
+    None
+}
+
+/// Returns `p3dShader_LODGeo` PS constant register for military camo vehicle/helicopter shaders
+/// whose `camo` DXT5 alpha stores a specular/reflection mask rather than opacity.
+#[inline]
+pub fn camo_vehicle_lod_register(ps: u64, vs: u64) -> i32 {
+    if ps == 0x8AA2D72E70D57A70 && vs == 0xC5916DDFA80000CD {
+        return 64;
+    }
+    if ps == 0x746DAB866A7430BD && vs == 0x55E5128A4650EC9C {
+        return 65;
+    }
+    -1
+}
+
+/// Converts Prototype's channel-packed horizon backdrop mask texture (`8F297D9055937476`,
+/// `s2` / `F92D4727F26FC333`) into a neutral slate-concrete urban skyline albedo while
+/// preserving its exact alpha silhouette cutout (`oC0.w = r2.w`).
+pub fn bake_backdrop_albedo(src_pixels: &[u32], dst_pixels: &mut Vec<u32>) {
+    dst_pixels.clear();
+    dst_pixels.reserve(src_pixels.len());
+    for &px in src_pixels {
+        let a = px & 0xFF00_0000;
+        let r = ((px >> 16) & 0xFF) as f32;
+        let g = ((px >> 8) & 0xFF) as f32;
+        let b = (px & 0xFF) as f32;
+        let mask_luma = (0.35 * r + 0.50 * g + 0.15 * b) / 255.0;
+        let v = 66.0 + 48.0 * mask_luma.clamp(0.0, 1.0);
+        let out_r = (v * 0.94).round().clamp(0.0, 255.0) as u32;
+        let out_g = (v * 0.97).round().clamp(0.0, 255.0) as u32;
+        let out_b = (v * 1.04).round().clamp(0.0, 255.0) as u32;
+        dst_pixels.push(a | (out_r << 16) | (out_g << 8) | out_b);
+    }
 }
 
 #[inline]
@@ -365,7 +410,10 @@ pub fn verified_albedo_sampler(ps: u64) -> i32 {
     if ps == 0x1559FD7CEBA2424E {
         return 1;
     }
-    if ps == 0x2AB0904D6806E008 || ps == 0x26632311C1D3EB18 {
+    if ps == 0x0897CAB6309AB058 {
+        return 2;
+    }
+    if ps == 0x2AB0904D6806E008 || ps == 0x26632311C1D3EB18 || ps == 0x746DAB866A7430BD {
         return 5;
     }
     if ps == 0xB8CEA50E7314F106 || ps == 0x8AA2D72E70D57A70 {

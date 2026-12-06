@@ -15,6 +15,9 @@ use crate::ffi::minhook::{
     MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_RemoveHook, MH_ERROR_ALREADY_CREATED, MH_OK,
 };
 use crate::log_msg;
+use crate::policy::d3d9_hook_policy::{
+    collect_unique_non_null, describe_code_addr, resolve_pe_export_in_module,
+};
 use crate::sync::SrwLock;
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -112,6 +115,10 @@ static ORIG_SHOW_CURSOR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut()
 static ORIG_GET_RAW_INPUT_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DI_GET_DEVICE_STATE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DI_GET_DEVICE_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_DI_GET_DEVICE_STATE_ALT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_DI_GET_DEVICE_DATA_ALT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static TARGET_DI_GET_DEVICE_STATE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static TARGET_DI_GET_DEVICE_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 static TRACKED_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static WND_OWNER_TID: AtomicU32 = AtomicU32::new(0);
@@ -303,12 +310,13 @@ unsafe fn is_di_mouse_device(dev: *mut c_void) -> bool {
     is_mouse
 }
 
-unsafe extern "system" fn hooked_di_get_device_state(
+unsafe fn hooked_di_get_device_state_common(
+    orig_slot: &AtomicPtr<c_void>,
     this: *mut c_void,
     cb_data: u32,
     lpv_data: *mut c_void,
 ) -> i32 {
-    let orig_ptr = ORIG_DI_GET_DEVICE_STATE.load(Ordering::Acquire);
+    let orig_ptr = orig_slot.load(Ordering::Acquire);
     if orig_ptr.is_null() {
         return 0;
     }
@@ -325,14 +333,31 @@ unsafe extern "system" fn hooked_di_get_device_state(
     hr
 }
 
-unsafe extern "system" fn hooked_di_get_device_data(
+unsafe extern "system" fn hooked_di_get_device_state(
+    this: *mut c_void,
+    cb_data: u32,
+    lpv_data: *mut c_void,
+) -> i32 {
+    hooked_di_get_device_state_common(&ORIG_DI_GET_DEVICE_STATE, this, cb_data, lpv_data)
+}
+
+unsafe extern "system" fn hooked_di_get_device_state_alt(
+    this: *mut c_void,
+    cb_data: u32,
+    lpv_data: *mut c_void,
+) -> i32 {
+    hooked_di_get_device_state_common(&ORIG_DI_GET_DEVICE_STATE_ALT, this, cb_data, lpv_data)
+}
+
+unsafe fn hooked_di_get_device_data_common(
+    orig_slot: &AtomicPtr<c_void>,
     this: *mut c_void,
     cb_object_data: u32,
     rgdod: *mut c_void,
     pdw_in_out: *mut u32,
     dw_flags: u32,
 ) -> i32 {
-    let orig_ptr = ORIG_DI_GET_DEVICE_DATA.load(Ordering::Acquire);
+    let orig_ptr = orig_slot.load(Ordering::Acquire);
     if orig_ptr.is_null() {
         return 0;
     }
@@ -345,6 +370,40 @@ unsafe extern "system" fn hooked_di_get_device_data(
         return 0; // DI_OK (also suppresses DI_BUFFEROVERFLOW while blocked)
     }
     hr
+}
+
+unsafe extern "system" fn hooked_di_get_device_data(
+    this: *mut c_void,
+    cb_object_data: u32,
+    rgdod: *mut c_void,
+    pdw_in_out: *mut u32,
+    dw_flags: u32,
+) -> i32 {
+    hooked_di_get_device_data_common(
+        &ORIG_DI_GET_DEVICE_DATA,
+        this,
+        cb_object_data,
+        rgdod,
+        pdw_in_out,
+        dw_flags,
+    )
+}
+
+unsafe extern "system" fn hooked_di_get_device_data_alt(
+    this: *mut c_void,
+    cb_object_data: u32,
+    rgdod: *mut c_void,
+    pdw_in_out: *mut u32,
+    dw_flags: u32,
+) -> i32 {
+    hooked_di_get_device_data_common(
+        &ORIG_DI_GET_DEVICE_DATA_ALT,
+        this,
+        cb_object_data,
+        rgdod,
+        pdw_in_out,
+        dw_flags,
+    )
 }
 
 // ============================================================================
@@ -424,7 +483,9 @@ pub unsafe fn initialize_input_hooks(hwnd: HWND) {
 }
 
 /// Lazily hooks `IDirectInputDevice8::GetDeviceState` & `GetDeviceData` once `dinput8.dll`
-/// is loaded in the process. Safe to call repeatedly (no-op once hooked or attempted after load).
+/// is loaded in the process. Resolves BOTH the real PE export inside `dinput8.dll` AND
+/// `GetProcAddress` so overlays that hook `GetProcAddress` (e.g. Steam Overlay) cannot cause us
+/// to miss the real `dinput8.dll` device vtable.
 pub unsafe fn ensure_dinput_hooks_installed() {
     if DINPUT_HOOKS_INSTALLED.load(Ordering::Acquire) {
         return;
@@ -436,71 +497,124 @@ pub unsafe fn ensure_dinput_hooks_installed() {
     if DINPUT_HOOK_ATTEMPTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let Some(create_sym) = GetProcAddress(dinput8, b"DirectInput8Create\0".as_ptr()) else {
+    let (pe_sym, _) = resolve_pe_export_in_module(dinput8, "DirectInput8Create");
+    let gpa_sym =
+        GetProcAddress(dinput8, b"DirectInput8Create\0".as_ptr()).map(|f| f as *mut c_void);
+    let (probes, probe_len) = collect_unique_non_null::<2>(&[
+        pe_sym.unwrap_or(std::ptr::null_mut()),
+        gpa_sym.unwrap_or(std::ptr::null_mut()),
+    ]);
+    if probe_len == 0 {
         return;
-    };
-    let create_di8: DirectInput8CreateFn = std::mem::transmute(create_sym);
-    let exe_hinst = GetModuleHandleA(std::ptr::null());
-    let mut di8: *mut c_void = std::ptr::null_mut();
-    let hr = create_di8(
-        exe_hinst,
-        DIRECTINPUT_VERSION,
-        &IID_IDIRECTINPUT8A,
-        &mut di8,
-        std::ptr::null_mut(),
+    }
+    log_msg!(
+        "[V60-INPUT] DirectInput8Create candidates: pe={} gpa={}\n",
+        describe_code_addr(pe_sym.unwrap_or(std::ptr::null_mut())),
+        describe_code_addr(gpa_sym.unwrap_or(std::ptr::null_mut()))
     );
-    if hr < 0 || di8.is_null() {
-        log_msg!("[V60-INPUT] DirectInput8Create probe failed hr={:#010X}\n", hr as u32);
-        return;
-    }
 
-    let di8_vtbl = *(di8 as *const *const *mut c_void);
-    let create_dev: unsafe extern "system" fn(
-        *mut c_void,
-        *const Guid,
-        *mut *mut c_void,
-        *mut c_void,
-    ) -> i32 = std::mem::transmute(*di8_vtbl.add(3));
-    let di8_release: unsafe extern "system" fn(*mut c_void) -> u32 =
-        std::mem::transmute(*di8_vtbl.add(2));
-
-    let mut mouse: *mut c_void = std::ptr::null_mut();
-    let hr_dev = create_dev(di8, &GUID_SYSMOUSE, &mut mouse, std::ptr::null_mut());
-    if hr_dev >= 0 && !mouse.is_null() {
-        let dev_vtbl = *(mouse as *const *const *mut c_void);
-        let addr_get_state = *dev_vtbl.add(9);
-        let addr_get_data = *dev_vtbl.add(10);
-        let dev_release: unsafe extern "system" fn(*mut c_void) -> u32 =
-            std::mem::transmute(*dev_vtbl.add(2));
-        dev_release(mouse);
-
-        let h_state = install_one_hook(
-            addr_get_state,
-            hooked_di_get_device_state as *mut c_void,
-            &ORIG_DI_GET_DEVICE_STATE,
+    let exe_hinst = GetModuleHandleA(std::ptr::null());
+    for &create_ptr in &probes[..probe_len] {
+        let create_di8: DirectInput8CreateFn = std::mem::transmute(create_ptr);
+        let mut di8: *mut c_void = std::ptr::null_mut();
+        let hr = create_di8(
+            exe_hinst,
+            DIRECTINPUT_VERSION,
+            &IID_IDIRECTINPUT8A,
+            &mut di8,
+            std::ptr::null_mut(),
         );
-        let h_data = install_one_hook(
-            addr_get_data,
-            hooked_di_get_device_data as *mut c_void,
-            &ORIG_DI_GET_DEVICE_DATA,
-        );
-        if h_state || h_data {
-            DINPUT_HOOKS_INSTALLED.store(true, Ordering::Release);
+        if hr < 0 || di8.is_null() {
+            log_msg!(
+                "[V60-INPUT] DirectInput8Create probe failed at {} hr={:#010X}\n",
+                describe_code_addr(create_ptr),
+                hr as u32
+            );
+            continue;
         }
-        log_msg!(
-            "[V60-INPUT] DirectInput8 mouse hooks: GetDeviceState={} ({:p}) GetDeviceData={} ({:p})\n",
-            h_state as i32,
-            addr_get_state,
-            h_data as i32,
-            addr_get_data
-        );
-    } else {
-        log_msg!(
-            "[V60-INPUT] DirectInput8 CreateDevice(SysMouse) probe failed hr={:#010X}\n",
-            hr_dev as u32
-        );
+
+        let di8_vtbl = *(di8 as *const *const *mut c_void);
+        let create_dev: unsafe extern "system" fn(
+            *mut c_void,
+            *const Guid,
+            *mut *mut c_void,
+            *mut c_void,
+        ) -> i32 = std::mem::transmute(*di8_vtbl.add(3));
+        let di8_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*di8_vtbl.add(2));
+
+        let mut mouse: *mut c_void = std::ptr::null_mut();
+        let hr_dev = create_dev(di8, &GUID_SYSMOUSE, &mut mouse, std::ptr::null_mut());
+        if hr_dev >= 0 && !mouse.is_null() {
+            let dev_vtbl = *(mouse as *const *const *mut c_void);
+            let addr_get_state = *dev_vtbl.add(9);
+            let addr_get_data = *dev_vtbl.add(10);
+            let dev_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*dev_vtbl.add(2));
+            dev_release(mouse);
+
+            let prev_state = TARGET_DI_GET_DEVICE_STATE.load(Ordering::Acquire);
+            let h_state = if prev_state.is_null() {
+                let ok = install_one_hook(
+                    addr_get_state,
+                    hooked_di_get_device_state as *mut c_void,
+                    &ORIG_DI_GET_DEVICE_STATE,
+                );
+                if ok {
+                    TARGET_DI_GET_DEVICE_STATE.store(addr_get_state, Ordering::Release);
+                }
+                ok
+            } else if prev_state != addr_get_state {
+                install_one_hook(
+                    addr_get_state,
+                    hooked_di_get_device_state_alt as *mut c_void,
+                    &ORIG_DI_GET_DEVICE_STATE_ALT,
+                )
+            } else {
+                true
+            };
+
+            let prev_data = TARGET_DI_GET_DEVICE_DATA.load(Ordering::Acquire);
+            let h_data = if prev_data.is_null() {
+                let ok = install_one_hook(
+                    addr_get_data,
+                    hooked_di_get_device_data as *mut c_void,
+                    &ORIG_DI_GET_DEVICE_DATA,
+                );
+                if ok {
+                    TARGET_DI_GET_DEVICE_DATA.store(addr_get_data, Ordering::Release);
+                }
+                ok
+            } else if prev_data != addr_get_data {
+                install_one_hook(
+                    addr_get_data,
+                    hooked_di_get_device_data_alt as *mut c_void,
+                    &ORIG_DI_GET_DEVICE_DATA_ALT,
+                )
+            } else {
+                true
+            };
+
+            if h_state || h_data {
+                DINPUT_HOOKS_INSTALLED.store(true, Ordering::Release);
+            }
+            log_msg!(
+                "[V60-INPUT] DirectInput8 mouse hooks (via {}): GetDeviceState={} ({}) GetDeviceData={} ({})\n",
+                describe_code_addr(create_ptr),
+                h_state as i32,
+                describe_code_addr(addr_get_state),
+                h_data as i32,
+                describe_code_addr(addr_get_data)
+            );
+        } else {
+            log_msg!(
+                "[V60-INPUT] DirectInput8 CreateDevice(SysMouse) probe failed via {} hr={:#010X}\n",
+                describe_code_addr(create_ptr),
+                hr_dev as u32
+            );
+        }
+        di8_release(di8);
     }
-    di8_release(di8);
 }
 
 unsafe fn call_orig_show_cursor(show: BOOL) -> i32 {
@@ -635,6 +749,10 @@ pub unsafe fn shutdown_input_hooks() {
     ORIG_GET_RAW_INPUT_DATA.store(std::ptr::null_mut(), Ordering::Release);
     ORIG_DI_GET_DEVICE_STATE.store(std::ptr::null_mut(), Ordering::Release);
     ORIG_DI_GET_DEVICE_DATA.store(std::ptr::null_mut(), Ordering::Release);
+    ORIG_DI_GET_DEVICE_STATE_ALT.store(std::ptr::null_mut(), Ordering::Release);
+    ORIG_DI_GET_DEVICE_DATA_ALT.store(std::ptr::null_mut(), Ordering::Release);
+    TARGET_DI_GET_DEVICE_STATE.store(std::ptr::null_mut(), Ordering::Release);
+    TARGET_DI_GET_DEVICE_DATA.store(std::ptr::null_mut(), Ordering::Release);
     WIN32_HOOKS_INSTALLED.store(false, Ordering::Release);
     DINPUT_HOOKS_INSTALLED.store(false, Ordering::Release);
     DINPUT_HOOK_ATTEMPTED.store(false, Ordering::Release);

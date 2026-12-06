@@ -177,13 +177,21 @@ pub fn update_api_camera(world_draws_last_frame: u64, camera_ready: bool) {
             let mut st = STATE.write();
             if !st.fallback_logged {
                 st.fallback_logged = true;
-                log_msg!("[V58-CAMERA] SetupCamera=NULL on 32-bit bridge; using verified V51 D3D9 SetTransform camera + API camera-cut reset\n");
+                if caps.is_gta4_fork {
+                    log_msg!("[V58-CAMERA] GTA IV / xoxor4d fork detected: bypassing SetupCamera; using verified V51 D3D9 SetTransform camera + API camera-cut reset\n");
+                } else {
+                    log_msg!("[V58-CAMERA] SetupCamera=NULL on 32-bit bridge; using verified V51 D3D9 SetTransform camera + API camera-cut reset\n");
+                }
             }
         }
     }
 
-    // 2. Camera cut event handling: clear Smart 360° temporal history + trigger Remix NRC/history reset.
+    // 2. Camera cut event handling: clear Smart 360° temporal history + trigger Remix NRC/history reset
+    //    and arm the 5-frame transition cooldown for StaticFfpBypass & heavy texture bakes.
     if let Some(reason) = cut_reason {
+        crate::bridge::vram_guard::trigger_transition_cooldown(
+            crate::policy::static_ffp_policy::STATIC_FFP_COOLDOWN_FRAMES,
+        );
         record_camera_cut();
         invalidate_smart360_history();
 
@@ -236,6 +244,9 @@ pub fn update_api_camera(world_draws_last_frame: u64, camera_ready: bool) {
 }
 
 pub fn reset_api_camera() {
+    crate::bridge::vram_guard::trigger_transition_cooldown(
+        crate::policy::static_ffp_policy::STATIC_FFP_COOLDOWN_FRAMES,
+    );
     let clear_pulse = {
         let mut st = STATE.write();
         st.detector.notify_device_reset();

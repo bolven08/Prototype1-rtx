@@ -40,4 +40,8 @@ fn main() {
     println!("cargo:rustc-link-lib=winmm");
     println!("cargo:rustc-link-lib=bcrypt");
     println!("cargo:rustc-link-lib=user32");
+
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        println!("cargo:rustc-link-arg-cdylib=/DEBUG:NONE");
+    }
 }

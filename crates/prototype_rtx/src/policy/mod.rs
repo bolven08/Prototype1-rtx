@@ -1,6 +1,8 @@
 pub mod api_lights_policy;
+pub mod buffer_keepalive_policy;
 pub mod buffer_mirror;
 pub mod captured_uv_rules;
+pub mod d3d9_hook_policy;
 pub mod hotkey_policy;
 pub mod ini_codec;
 pub mod material_policy;

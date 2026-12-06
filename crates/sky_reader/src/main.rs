@@ -40,6 +40,9 @@ const RUNTIME_V1_SHA256: &str =
 // Verified Remix Plus v2.0.0 runtime (`.trex/d3d9.dll`, tag `remix-plus-2.0.0`)
 const RUNTIME_V2_0_0_SHA256: &str =
     "BB2F2753CC520E66A45D82AA2D5C2433B5CD5C80F1237178D2E36215220467F1";
+// Verified GTA IV RTX Remix Runtime 1.8.0 (xoxor4d fork, `remix-main+c10e5b5e`, `.trex/d3d9.dll`)
+const RUNTIME_GTA4_1_8_0_SHA256: &str =
+    "3EEA234A6E86C9B17DB8C74DC35DAFB59599F5BC0E0025ABDD0BBDEA4C2506F2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SkyModeLayout {
@@ -61,6 +64,14 @@ const LAYOUT_V2_0_0: SkyModeLayout = SkyModeLayout {
     value_rva: 0x0DC3_39E8,
     check_rva: 0x0048_C379,
     check_bytes: [0x83, 0x3D, 0x68, 0x76, 0x7A, 0x0D, 0x01],
+};
+
+const LAYOUT_GTA4_1_8_0: SkyModeLayout = SkyModeLayout {
+    // RtxOptions::skyMode at 0x0F86CBE0, value at +0x58 = 0x0F86CC38.
+    // Confirmed at 0x1C2198: `83 3D 99 AA 6A 0F 01` (`cmp dword ptr [rip+0x0F6AAA99], 1`).
+    value_rva: 0x0F86_CC38,
+    check_rva: 0x001C_2198,
+    check_bytes: [0x83, 0x3D, 0x99, 0xAA, 0x6A, 0x0F, 0x01],
 };
 
 #[repr(C)]
@@ -427,6 +438,9 @@ fn resolve_runtime_layout(path: &str) -> Option<SkyModeLayout> {
     if hex == RUNTIME_V1_SHA256 {
         return Some(LAYOUT_V1);
     }
+    if hex == RUNTIME_GTA4_1_8_0_SHA256 {
+        return Some(LAYOUT_GTA4_1_8_0);
+    }
     discover_layout_from_pe(path)
 }
 
@@ -660,11 +674,19 @@ mod tests {
         let current = unsafe { GetCurrentProcess() };
         let base_v1 = (&source as *const i32 as usize).wrapping_sub(LAYOUT_V1.value_rva);
         let base_v2 = (&source as *const i32 as usize).wrapping_sub(LAYOUT_V2_0_0.value_rva);
+        let base_gta4 =
+            (&source as *const i32 as usize).wrapping_sub(LAYOUT_GTA4_1_8_0.value_rva);
 
         assert!(read_mode(current, base_v1, LAYOUT_V1.value_rva, &mut result) && result == 0);
         assert!(read_mode(current, base_v2, LAYOUT_V2_0_0.value_rva, &mut result) && result == 0);
+        assert!(
+            read_mode(current, base_gta4, LAYOUT_GTA4_1_8_0.value_rva, &mut result) && result == 0
+        );
         unsafe { std::ptr::write_volatile(&mut source, 1) };
         assert!(read_mode(current, base_v2, LAYOUT_V2_0_0.value_rva, &mut result) && result == 1);
+        assert!(
+            read_mode(current, base_gta4, LAYOUT_GTA4_1_8_0.value_rva, &mut result) && result == 1
+        );
         unsafe { std::ptr::write_volatile(&mut source, -1) };
         assert!(!read_mode(current, base_v2, LAYOUT_V2_0_0.value_rva, &mut result));
         assert!(!read_mode(current, 0, LAYOUT_V2_0_0.value_rva, &mut result));
@@ -716,6 +738,20 @@ mod tests {
             assert_eq!(live.check_bytes, LAYOUT_V2_0_0.check_bytes);
             let resolved = resolve_runtime_layout(v2_dll).expect("SHA-256 fast path");
             assert_eq!(resolved, LAYOUT_V2_0_0);
+        }
+
+        // If the GTA IV RTX Remix 1.8.0 runtime is installed in the live game folder, verify it too.
+        let gta4_dll = r"E:\Prototype (2009)\Prototype\.trex\d3d9.dll";
+        if std::path::Path::new(gta4_dll).exists()
+            && compute_sha256_hex(gta4_dll).as_deref() == Some(RUNTIME_GTA4_1_8_0_SHA256)
+        {
+            let live = discover_layout_from_pe(gta4_dll)
+                .expect("PE AOB discovery must find skyMode in GTA IV 1.8.0 d3d9.dll");
+            assert_eq!(live.value_rva, LAYOUT_GTA4_1_8_0.value_rva);
+            assert_eq!(live.check_rva, LAYOUT_GTA4_1_8_0.check_rva);
+            assert_eq!(live.check_bytes, LAYOUT_GTA4_1_8_0.check_bytes);
+            let resolved = resolve_runtime_layout(gta4_dll).expect("GTA4 SHA-256 fast path");
+            assert_eq!(resolved, LAYOUT_GTA4_1_8_0);
         }
     }
 }

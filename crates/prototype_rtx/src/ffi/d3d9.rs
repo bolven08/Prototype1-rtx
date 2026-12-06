@@ -513,6 +513,71 @@ pub struct D3DDISPLAYMODE {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D3DDISPLAYMODEEX {
+    pub size: UINT,
+    pub width: UINT,
+    pub height: UINT,
+    pub refresh_rate: UINT,
+    pub format: D3DFORMAT,
+    pub scan_line_ordering: UINT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComGuid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+// {02177241-69FC-400C-8FF1-93A44DF6861D}
+pub const IID_IDIRECT3D9EX: ComGuid = ComGuid {
+    data1: 0x0217_7241,
+    data2: 0x69FC,
+    data3: 0x400C,
+    data4: [0x8F, 0xF1, 0x93, 0xA4, 0x4D, 0xF6, 0x86, 0x1D],
+};
+
+// {B18B10CE-2649-405A-870F-95F777D4313A}
+pub const IID_IDIRECT3DDEVICE9EX: ComGuid = ComGuid {
+    data1: 0xB18B_10CE,
+    data2: 0x2649,
+    data3: 0x405A,
+    data4: [0x87, 0x0F, 0x95, 0xF7, 0x77, 0xD4, 0x31, 0x3A],
+};
+
+#[repr(C)]
+pub struct IDirect3D9Ex {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct IDirect3DDevice9Ex {
+    _private: [u8; 0],
+}
+
+#[inline]
+pub unsafe fn com_query_interface(
+    obj: *mut c_void,
+    iid: &ComGuid,
+) -> Option<*mut c_void> {
+    if obj.is_null() {
+        return None;
+    }
+    let qi: unsafe extern "system" fn(*mut c_void, *const ComGuid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(*com_vtable(obj).add(0));
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr = qi(obj, iid as *const ComGuid, &mut out);
+    if succeeded(hr) && !out.is_null() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct D3DDEVICE_CREATION_PARAMETERS {
     pub adapter_ordinal: UINT,
@@ -1257,6 +1322,10 @@ pub unsafe fn dev_get_vertex_declaration(
 
 pub unsafe fn dev_set_fvf(dev: *mut IDirect3DDevice9, fvf: DWORD) -> HRESULT {
     vcall!(dev, 89, (DWORD) -> HRESULT, fvf)
+}
+
+pub unsafe fn dev_get_fvf(dev: *mut IDirect3DDevice9, out: *mut DWORD) -> HRESULT {
+    vcall!(dev, 90, (*mut DWORD) -> HRESULT, out)
 }
 
 pub unsafe fn dev_create_vertex_shader(
