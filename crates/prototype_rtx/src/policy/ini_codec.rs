@@ -139,6 +139,12 @@ pub fn update_ini_text(existing: &str, bundle: &IniSettingsBundle) -> String {
             vec![
                 ("Enabled", b01(sun.enabled).to_owned()),
                 ("SyncNumos", b01(sun.sync_numos).to_owned()),
+                ("SyncNumosMoon", b01(sun.sync_numos_moon).to_owned()),
+                (
+                    "SyncNumosAtmosphere",
+                    b01(sun.sync_numos_atmosphere).to_owned(),
+                ),
+                ("SyncNumosWeather", b01(sun.sync_numos_weather).to_owned()),
                 ("EnableFallbackLight", b01(sun.enable_fallback).to_owned()),
                 ("RadianceScale", f2(sun.radiance_scale)),
                 ("NumosSunIntensityScale", f2(sun.numos_intensity_scale)),

@@ -1,3 +1,5 @@
+use crate::bridge::api_atmosphere::force_atmosphere_resync;
+use crate::bridge::api_camera::request_nrc_history_reset;
 use crate::bridge::remix_api_client::{
     capabilities, ensure_connected, is_connected, set_config_variable,
 };
@@ -8,8 +10,8 @@ use crate::ffi::d3d9::{
 };
 use crate::log_msg;
 use crate::math::sun_math::{
-    angular_delta_deg, compute_numos_atmosphere_params, recover_sky_sun, sky_sun_radiance,
-    sun_pose_from_ray, NumosAtmosphereParams, SunPose,
+    angular_delta_deg, compute_numos_atmosphere_params_with_palette, recover_sky_sun,
+    sky_sun_radiance, sun_pose_from_ray, NumosAtmosphereParams, SkydomePalette, SunPose,
 };
 use crate::policy::sky_reader_protocol::{is_numos_sky, is_original_sky, SkyReaderSnapshot};
 use crate::sync::SrwLock;
@@ -24,6 +26,9 @@ use windows_sys::Win32::System::WindowsProgramming::{
 pub struct SunConfig {
     pub enabled: bool,
     pub sync_numos: bool,
+    pub sync_numos_moon: bool,
+    pub sync_numos_atmosphere: bool,
+    pub sync_numos_weather: bool,
     pub enable_fallback: bool,
     pub radiance_scale: f32,
     pub numos_intensity_scale: f32,
@@ -34,6 +39,9 @@ impl Default for SunConfig {
         Self {
             enabled: true,
             sync_numos: true,
+            sync_numos_moon: true,
+            sync_numos_atmosphere: true,
+            sync_numos_weather: true,
             enable_fallback: true,
             radiance_scale: 2.0,
             numos_intensity_scale: 1.0,
@@ -91,6 +99,18 @@ pub fn parse_sun_ini(text: &str) -> SunConfig {
             if let Ok(i) = val.parse::<i32>() {
                 cfg.sync_numos = i != 0;
             }
+        } else if key.eq_ignore_ascii_case("SyncNumosMoon") {
+            if let Ok(i) = val.parse::<i32>() {
+                cfg.sync_numos_moon = i != 0;
+            }
+        } else if key.eq_ignore_ascii_case("SyncNumosAtmosphere") {
+            if let Ok(i) = val.parse::<i32>() {
+                cfg.sync_numos_atmosphere = i != 0;
+            }
+        } else if key.eq_ignore_ascii_case("SyncNumosWeather") {
+            if let Ok(i) = val.parse::<i32>() {
+                cfg.sync_numos_weather = i != 0;
+            }
         } else if key.eq_ignore_ascii_case("EnableFallbackLight") {
             if let Ok(i) = val.parse::<i32>() {
                 cfg.enable_fallback = i != 0;
@@ -130,10 +150,12 @@ impl SunSource {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SunBridgeLiveStatus {
     pub sky_mode: i32,
     pub sky_reader_status: u32,
+    pub rt_enabled: i32,
+    pub vanilla_passthrough: bool,
     pub enabled: bool,
     pub sync_numos: bool,
     pub sync_active: bool,
@@ -143,8 +165,36 @@ pub struct SunBridgeLiveStatus {
     pub rotation_deg: f32,
     pub numos_elevation_deg: f32,
     pub numos_intensity: f32,
+    pub numos_moon_enabled: bool,
+    pub numos_aerosol: f32,
+    pub numos_weather: &'static str,
     pub updates: u32,
     pub numos_updates: u32,
+}
+
+impl Default for SunBridgeLiveStatus {
+    fn default() -> Self {
+        Self {
+            sky_mode: -1,
+            sky_reader_status: 0,
+            rt_enabled: -1,
+            vanilla_passthrough: false,
+            enabled: true,
+            sync_numos: true,
+            sync_active: false,
+            numos_active: false,
+            source: SunSource::None,
+            elevation_deg: 0.0,
+            rotation_deg: 0.0,
+            numos_elevation_deg: 0.0,
+            numos_intensity: 0.0,
+            numos_moon_enabled: false,
+            numos_aerosol: 1.0,
+            numos_weather: "fair",
+            updates: 0,
+            numos_updates: 0,
+        }
+    }
 }
 
 struct SunState {
@@ -152,15 +202,29 @@ struct SunState {
     connected_logged: bool,
     skydome_raw_rgb: [f32; 3],
     skydome_radiance: [f32; 3],
+    skydome_palette: Option<SkydomePalette>,
     sent_radiance: [f32; 3],
+    last_valid_pose: SunPose,
+    last_valid_raw_rgb: [f32; 3],
+    last_valid_scaled_rad: [f32; 3],
+    last_valid_palette: Option<SkydomePalette>,
+    have_last_valid: bool,
     last_sky_mode: i32,
     last_sky_status: u32,
+    last_rt_enabled: i32,
+    cached_snapshot: SkyReaderSnapshot,
+    cached_snapshot_ok: bool,
     owns_fallback: bool,
     fallback_disabled_for_numos: bool,
     have_skydome: bool,
     have_sent: bool,
     have_sent_numos: bool,
     numos_time_cycle_disabled: bool,
+    numos_moon_init_sent: bool,
+    numos_atmo_sent: bool,
+    sent_weather: Option<&'static str>,
+    pending_weather: Option<&'static str>,
+    pending_weather_since: u32,
     stale_reported: bool,
     tod_fallback_logged: bool,
     last_source: SunSource,
@@ -185,15 +249,29 @@ impl SunState {
             connected_logged: false,
             skydome_raw_rgb: [0.0; 3],
             skydome_radiance: [0.0; 3],
+            skydome_palette: None,
             sent_radiance: [0.0; 3],
+            last_valid_pose: SunPose::default(),
+            last_valid_raw_rgb: [0.0; 3],
+            last_valid_scaled_rad: [0.0; 3],
+            last_valid_palette: None,
+            have_last_valid: false,
             last_sky_mode: -99,
             last_sky_status: 0,
+            last_rt_enabled: -99,
+            cached_snapshot: SkyReaderSnapshot::default(),
+            cached_snapshot_ok: false,
             owns_fallback: false,
             fallback_disabled_for_numos: false,
             have_skydome: false,
             have_sent: false,
             have_sent_numos: false,
             numos_time_cycle_disabled: false,
+            numos_moon_init_sent: false,
+            numos_atmo_sent: false,
+            sent_weather: None,
+            pending_weather: None,
+            pending_weather_since: 0,
             stale_reported: false,
             tod_fallback_logged: false,
             last_source: SunSource::None,
@@ -207,6 +285,7 @@ impl SunState {
             send_failures: 0,
             live_status: SunBridgeLiveStatus {
                 sky_mode: -1,
+                rt_enabled: -1,
                 enabled: cfg.enabled,
                 sync_numos: cfg.sync_numos,
                 ..SunBridgeLiveStatus::default()
@@ -240,9 +319,114 @@ static LIVE_SUN_RAW_R: AtomicU32 = AtomicU32::new(0);
 static LIVE_SUN_RAW_G: AtomicU32 = AtomicU32::new(0);
 static LIVE_SUN_RAW_B: AtomicU32 = AtomicU32::new(0);
 static LIVE_SKY_MODE: AtomicI32 = AtomicI32::new(0);
+static LIVE_RT_ENABLED: AtomicI32 = AtomicI32::new(-1);
+static MANUAL_VANILLA_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
+static VANILLA_PASSTHROUGH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_SKYDOME_VALID: AtomicBool = AtomicBool::new(false);
 static LIVE_SKYDOME_TICK: AtomicU32 = AtomicU32::new(0);
 static ENGINE_SKY_CAPTURE_NEEDED: AtomicBool = AtomicBool::new(true);
+
+#[inline]
+fn refresh_vanilla_flag() -> bool {
+    let manual = MANUAL_VANILLA_PASSTHROUGH.load(Ordering::Relaxed);
+    let rt_off = LIVE_RT_ENABLED.load(Ordering::Relaxed) == 0;
+    let active = manual || rt_off;
+    VANILLA_PASSTHROUGH_ACTIVE.store(active, Ordering::Release);
+    active
+}
+
+/// Ultra-fast lock-free check used at the top of D3D9 draw & engine visibility hooks.
+/// Returns `true` when `rtx.enableRaytracing == False` (read live from Remix Plus) OR when
+/// the user enabled the manual vanilla passthrough toggle in the overlay menu.
+#[inline]
+pub fn is_vanilla_passthrough_active() -> bool {
+    VANILLA_PASSTHROUGH_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn current_runtime_rt_enabled() -> i32 {
+    LIVE_RT_ENABLED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn manual_vanilla_passthrough() -> bool {
+    MANUAL_VANILLA_PASSTHROUGH.load(Ordering::Relaxed)
+}
+
+pub fn set_manual_vanilla_passthrough(enabled: bool) {
+    MANUAL_VANILLA_PASSTHROUGH.store(enabled, Ordering::Release);
+    let active = refresh_vanilla_flag();
+    with_sun_state(|st| {
+        st.live_status.vanilla_passthrough = active;
+    });
+}
+
+/// Forces immediate sun/Numos/fallback re-synchronization on the next `update_sun_bridge()` tick
+/// (called when leaving vanilla passthrough or manually requesting a sky refresh).
+pub fn force_sun_resync() {
+    let now = unsafe { GetTickCount() };
+    with_sun_state(|st| {
+        // Hold the last verified Skydome sample briefly across pause / Vanilla->RT resume so
+        // night scenes don't momentarily flash to EngineToD midday defaults on frame 0.
+        if st.have_skydome {
+            st.skydome_time = now;
+        }
+        st.have_sent = false;
+        st.have_sent_numos = false;
+        st.numos_time_cycle_disabled = false;
+        st.numos_moon_init_sent = false;
+        st.numos_atmo_sent = false;
+        st.fallback_disabled_for_numos = false;
+        st.sent_weather = None;
+        st.last_send = 0;
+    });
+}
+
+/// Lightweight frame-start poll of `prototype_sky_reader.exe` shared memory so both `skyMode`
+/// and `enableRaytracing` are fresh BEFORE camera/atmosphere/lights sync and before the next
+/// frame's D3D9 draw calls execute. Returns `(live_sky_mode, vanilla_passthrough_active)`.
+pub fn poll_runtime_remix_state() -> (i32, bool) {
+    let now = unsafe { GetTickCount() };
+    let mut sky = SkyReaderSnapshot::default();
+    let read = read_remix_sky_mode(&mut sky);
+    let age = now.wrapping_sub(sky.tick);
+    let mode = if read && sky.status == 1 {
+        sky.sky_mode
+    } else {
+        -1
+    };
+    let rt_val = if read && sky.status == 1 && age <= 1500 {
+        sky.rt_enabled
+    } else {
+        -1
+    };
+    if mode >= 0 {
+        LIVE_SKY_MODE.store(mode, Ordering::Relaxed);
+    }
+    if rt_val >= 0 {
+        LIVE_RT_ENABLED.store(rt_val, Ordering::Relaxed);
+    } else if !read || sky.status != 1 || age > 1500 {
+        // Unknown / helper disconnected: default safely to RTX active (-1 -> not 0).
+        LIVE_RT_ENABLED.store(-1, Ordering::Relaxed);
+    }
+    let vanilla = refresh_vanilla_flag();
+    with_sun_state(|st| {
+        st.cached_snapshot = sky;
+        st.cached_snapshot_ok = read;
+        st.live_status.rt_enabled = rt_val;
+        st.live_status.vanilla_passthrough = vanilla;
+        if rt_val != st.last_rt_enabled {
+            if st.last_rt_enabled != -99 || rt_val >= 0 {
+                log_msg!(
+                    "[V19-SUN] runtime enableRaytracing={} (1=RT on, 0=Vanilla, -1=unknown)\n",
+                    rt_val
+                );
+            }
+            st.last_rt_enabled = rt_val;
+        }
+    });
+    (mode, vanilla)
+}
 
 fn publish_live_sun(pose: Option<SunPose>, radiance: [f32; 3], raw_color: [f32; 3]) {
     LIVE_SUN_SEQ.fetch_add(1, Ordering::AcqRel);
@@ -361,13 +545,19 @@ pub fn set_sun_config(cfg: SunConfig) {
             state.have_sent = false;
             state.have_sent_numos = false;
             state.numos_time_cycle_disabled = false;
+            state.numos_moon_init_sent = false;
+            state.numos_atmo_sent = false;
+            state.sent_weather = None;
             state.last_send = 0;
             state.live_status.enabled = clean.enabled;
             state.live_status.sync_numos = clean.sync_numos;
             log_msg!(
-                "[V19-SUN] Live config updated: enabled={} syncNumos={} fallback={} radianceScale={:.3} numosIntensityScale={:.3}\n",
+                "[V19-SUN] Live config updated: enabled={} syncNumos={} moon={} atmo={} weather={} fallback={} radianceScale={:.3} numosIntensityScale={:.3}\n",
                 clean.enabled as i32,
                 clean.sync_numos as i32,
+                clean.sync_numos_moon as i32,
+                clean.sync_numos_atmosphere as i32,
+                clean.sync_numos_weather as i32,
                 clean.enable_fallback as i32,
                 clean.radiance_scale,
                 clean.numos_intensity_scale
@@ -479,6 +669,24 @@ pub fn configure_sun_bridge(ini: &str) {
                     c_ini.as_ptr() as *const u8,
                 ) != 0
             };
+            let sync_numos_moon = GetPrivateProfileIntA(
+                b"Sun\0".as_ptr(),
+                b"SyncNumosMoon\0".as_ptr(),
+                1,
+                c_ini.as_ptr() as *const u8,
+            ) != 0;
+            let sync_numos_atmosphere = GetPrivateProfileIntA(
+                b"Sun\0".as_ptr(),
+                b"SyncNumosAtmosphere\0".as_ptr(),
+                1,
+                c_ini.as_ptr() as *const u8,
+            ) != 0;
+            let sync_numos_weather = GetPrivateProfileIntA(
+                b"Sun\0".as_ptr(),
+                b"SyncNumosWeather\0".as_ptr(),
+                1,
+                c_ini.as_ptr() as *const u8,
+            ) != 0;
             let enable_fallback = GetPrivateProfileIntA(
                 b"Sun\0".as_ptr(),
                 b"EnableFallbackLight\0".as_ptr(),
@@ -491,6 +699,9 @@ pub fn configure_sun_bridge(ini: &str) {
             SunConfig {
                 enabled,
                 sync_numos,
+                sync_numos_moon,
+                sync_numos_atmosphere,
+                sync_numos_weather,
                 enable_fallback,
                 radiance_scale,
                 numos_intensity_scale,
@@ -502,12 +713,19 @@ pub fn configure_sun_bridge(ini: &str) {
         state.have_sent = false;
         state.have_sent_numos = false;
         state.numos_time_cycle_disabled = false;
+        state.numos_moon_init_sent = false;
+        state.numos_atmo_sent = false;
+        state.sent_weather = None;
+        state.last_send = 0;
         state.live_status.enabled = cfg.enabled;
         state.live_status.sync_numos = cfg.sync_numos;
         log_msg!(
-            "[V19-SUN] enabled={} syncNumos={} fallback={} radianceScale={:.3} numosIntensityScale={:.3} (Original + Numos ToD sync)\n",
+            "[V19-SUN] enabled={} syncNumos={} moon={} atmo={} weather={} fallback={} radianceScale={:.3} numosIntensityScale={:.3} (Original + Numos ToD sync)\n",
             cfg.enabled as i32,
             cfg.sync_numos as i32,
+            cfg.sync_numos_moon as i32,
+            cfg.sync_numos_atmosphere as i32,
+            cfg.sync_numos_weather as i32,
             cfg.enable_fallback as i32,
             cfg.radiance_scale,
             cfg.numos_intensity_scale
@@ -521,7 +739,9 @@ pub unsafe fn observe_sky_sun(device: *mut IDirect3DDevice9, ps: u64, vs: u64) {
     }
     with_sun_state(|state| {
         let mut light = [0.0f32; 4];
-        let mut color = [0.0f32; 4];
+        // Read `ps c0..c6` in one contiguous call:
+        // c0 = Cloud_UpperColour, c3 = SunColour, c4 = DecayColour, c5 = SkyParams, c6 = HorizonParams.
+        let mut sky_consts = [0.0f32; 28];
         let mut world = [0.0f32; 16];
         if failed(dev_get_pixel_shader_constant_f(
             device,
@@ -530,9 +750,9 @@ pub unsafe fn observe_sky_sun(device: *mut IDirect3DDevice9, ps: u64, vs: u64) {
             1,
         )) || failed(dev_get_pixel_shader_constant_f(
             device,
-            3,
-            color.as_mut_ptr(),
-            1,
+            0,
+            sky_consts.as_mut_ptr(),
+            7,
         )) || failed(dev_get_vertex_shader_constant_f(
             device,
             4,
@@ -544,7 +764,13 @@ pub unsafe fn observe_sky_sun(device: *mut IDirect3DDevice9, ps: u64, vs: u64) {
         let mut value = SunPose::default();
         let mut radiance = [0.0f32; 3];
         let light3 = [light[0], light[1], light[2]];
-        let color3 = [color[0], color[1], color[2]];
+        let color3 = [sky_consts[12], sky_consts[13], sky_consts[14]];
+        let palette = SkydomePalette {
+            cloud_rgb: [sky_consts[0], sky_consts[1], sky_consts[2]],
+            decay_rgb: [sky_consts[16], sky_consts[17], sky_consts[18]],
+            sky_rgb: [sky_consts[20], sky_consts[21], sky_consts[22]],
+            horizon_rgb: [sky_consts[24], sky_consts[25], sky_consts[26]],
+        };
         if recover_sky_sun(&light3, &world, &mut value)
             && sky_sun_radiance(&color3, state.config.radiance_scale, &mut radiance)
         {
@@ -560,6 +786,7 @@ pub unsafe fn observe_sky_sun(device: *mut IDirect3DDevice9, ps: u64, vs: u64) {
             state.skydome_pose = value;
             state.skydome_raw_rgb = color3;
             state.skydome_radiance = radiance;
+            state.skydome_palette = Some(palette);
             state.skydome_time = now;
             state.have_skydome = true;
         }
@@ -578,19 +805,56 @@ fn disable_fallback_light_if_owned(state: &mut SunState, reason: &str) {
 }
 
 pub fn update_sun_bridge() {
+    let mut need_nrc_reset = false;
+    let mut need_atmo_resync = false;
     with_sun_state(|state| unsafe {
+        if is_vanilla_passthrough_active() {
+            state.live_status.sync_active = false;
+            state.live_status.numos_active = false;
+            state.live_status.vanilla_passthrough = true;
+            return;
+        }
         let now = GetTickCount();
         let mut sky = SkyReaderSnapshot::default();
-        let read = read_remix_sky_mode(&mut sky);
+        let read = if state.cached_snapshot_ok
+            && now.wrapping_sub(state.cached_snapshot.tick) <= 60
+        {
+            sky = state.cached_snapshot;
+            true
+        } else {
+            let ok = read_remix_sky_mode(&mut sky);
+            state.cached_snapshot = sky;
+            state.cached_snapshot_ok = ok;
+            ok
+        };
         let age = now.wrapping_sub(sky.tick);
         let mode = if read && sky.status == 1 {
             sky.sky_mode
         } else {
             -1
         };
+        let rt_val = if read && sky.status == 1 && age <= 1500 {
+            sky.rt_enabled
+        } else {
+            -1
+        };
         if mode >= 0 {
             LIVE_SKY_MODE.store(mode, Ordering::Relaxed);
         }
+        if rt_val >= 0 {
+            LIVE_RT_ENABLED.store(rt_val, Ordering::Relaxed);
+            if refresh_vanilla_flag() {
+                state.live_status.rt_enabled = rt_val;
+                state.live_status.vanilla_passthrough = true;
+                state.live_status.sync_active = false;
+                state.live_status.numos_active = false;
+                return;
+            }
+        }
+        let prev_mode = state.last_sky_mode;
+        let switched_numos_to_original = prev_mode > 0 && mode == 0;
+        let switched_original_to_numos = prev_mode == 0 && mode > 0;
+        let mode_switched = mode != prev_mode && mode >= 0;
         if mode != state.last_sky_mode || sky.status != state.last_sky_status {
             if mode != state.last_sky_mode {
                 log_msg!(
@@ -599,10 +863,29 @@ pub fn update_sun_bridge() {
                     sky.status,
                     state.config.sync_numos as i32
                 );
+                // Reset throttle timer `last_send = 0` so mode switches apply on the VERY FIRST frame
+                // with zero 250 ms delay (fixes slow Original sky/sun restoration after leaving Numos).
                 state.have_sent = false;
                 state.have_sent_numos = false;
                 state.numos_time_cycle_disabled = false;
+                state.numos_moon_init_sent = false;
+                state.numos_atmo_sent = false;
                 state.fallback_disabled_for_numos = false;
+                state.sent_weather = None;
+                state.pending_weather = None;
+                state.last_send = 0;
+                if switched_numos_to_original {
+                    need_nrc_reset = true;
+                    need_atmo_resync = true;
+                    log_msg!(
+                        "[V19-SUN] Sky switched Numos -> Original: restoring fallback sun & flushing NRC history immediately\n"
+                    );
+                } else if switched_original_to_numos {
+                    need_nrc_reset = true;
+                    log_msg!(
+                        "[V19-SUN] Sky switched Original -> Numos: syncing atmosphere & flushing NRC history immediately\n"
+                    );
+                }
             }
             state.last_sky_mode = mode;
             state.last_sky_status = sky.status;
@@ -621,12 +904,14 @@ pub fn update_sun_bridge() {
         let mut active_pose = SunPose::default();
         let mut active_raw_rgb = [0.0f32; 3];
         let mut active_scaled_rad = [0.0f32; 3];
+        let mut active_palette: Option<SkydomePalette> = None;
 
         if skydome_fresh {
             active_source = SunSource::Skydome;
             active_pose = state.skydome_pose;
             active_raw_rgb = state.skydome_raw_rgb;
             active_scaled_rad = state.skydome_radiance;
+            active_palette = state.skydome_palette;
         } else if let Some(g) = engine_sky {
             if g.has_directional {
                 let mut pose = SunPose::default();
@@ -653,6 +938,16 @@ pub fn update_sun_bridge() {
             }
         }
 
+        if active_source != SunSource::None {
+            state.last_valid_pose = active_pose;
+            state.last_valid_raw_rgb = active_raw_rgb;
+            state.last_valid_scaled_rad = active_scaled_rad;
+            if active_palette.is_some() {
+                state.last_valid_palette = active_palette;
+            }
+            state.have_last_valid = true;
+        }
+
         let original = read && is_original_sky(sky.status, sky.sky_mode, age);
         let numos =
             read && is_numos_sky(sky.status, sky.sky_mode, age) && !capabilities().is_gta4_fork;
@@ -660,6 +955,8 @@ pub fn update_sun_bridge() {
         // Refresh live status snapshot for overlay UI before early returns.
         state.live_status.sky_mode = mode;
         state.live_status.sky_reader_status = sky.status;
+        state.live_status.rt_enabled = rt_val;
+        state.live_status.vanilla_passthrough = false;
         state.live_status.enabled = state.config.enabled;
         state.live_status.sync_numos = state.config.sync_numos;
         state.live_status.source = active_source;
@@ -695,75 +992,223 @@ pub fn update_sun_bridge() {
                 return;
             }
 
-            state.live_status.numos_active = true;
-            state.live_status.sync_active = active_source != SunSource::None;
-
+            // If user switched Original -> Numos while paused in Remix menu (no fresh draw in last 2s),
+            // immediately seed Numos from `last_valid_pose` so the sky matches right away.
             if active_source == SunSource::None {
-                if state.have_skydome && !state.stale_reported {
-                    log_msg!(
-                        "[V19-SUN-NUMOS] No live Skydome or EngineToD sun sample; holding last Numos atmosphere\n"
-                    );
-                    state.stale_reported = true;
+                if mode_switched && state.have_last_valid {
+                    active_source = SunSource::Skydome;
+                    active_pose = state.last_valid_pose;
+                    active_raw_rgb = state.last_valid_raw_rgb;
+                    active_palette = state.last_valid_palette;
+                } else {
+                    state.live_status.numos_active = true;
+                    state.live_status.sync_active = false;
+                    if state.have_skydome && !state.stale_reported {
+                        log_msg!(
+                            "[V19-SUN-NUMOS] No live Skydome or EngineToD sun sample; holding last Numos atmosphere\n"
+                        );
+                        state.stale_reported = true;
+                    }
+                    return;
                 }
-                return;
             }
-            if now.wrapping_sub(state.last_send) < 250 {
+
+            state.live_status.numos_active = true;
+            state.live_status.sync_active = true;
+
+            if !mode_switched && state.last_send != 0 && now.wrapping_sub(state.last_send) < 250 {
                 return;
             }
 
-            let Some(params) = compute_numos_atmosphere_params(
+            let Some(params) = compute_numos_atmosphere_params_with_palette(
                 &active_pose,
                 active_raw_rgb,
                 ambient_rgb,
+                active_palette,
                 state.config.numos_intensity_scale,
             ) else {
                 return;
             };
             state.live_status.numos_elevation_deg = params.sun_elevation_deg;
             state.live_status.numos_intensity = params.sun_intensity;
+            state.live_status.numos_moon_enabled = params.moon_enabled;
+            state.live_status.numos_aerosol = params.aerosol_density;
+            state.live_status.numos_weather = params.weather_id;
 
             let source_changed = active_source != state.last_source;
-            if state.have_sent_numos && state.numos_time_cycle_disabled && !source_changed {
-                let elev_diff = (params.sun_elevation_deg - state.sent_numos.sun_elevation_deg).abs();
-                let rot_diff =
-                    angular_delta_deg(params.sun_rotation_deg, state.sent_numos.sun_rotation_deg);
-                let int_diff = (params.sun_intensity - state.sent_numos.sun_intensity).abs();
-                let illum_diff = (params.sun_illuminance[0] - state.sent_numos.sun_illuminance[0])
+            let force_keepalive =
+                mode_switched || state.last_send == 0 || now.wrapping_sub(state.last_send) >= 5000;
+
+            let sun_dirty = !state.have_sent_numos
+                || !state.numos_time_cycle_disabled
+                || source_changed
+                || force_keepalive
+                || (params.sun_elevation_deg - state.sent_numos.sun_elevation_deg).abs() >= 0.05
+                || angular_delta_deg(params.sun_rotation_deg, state.sent_numos.sun_rotation_deg)
+                    >= 0.05
+                || (params.sun_intensity - state.sent_numos.sun_intensity).abs() >= 0.01
+                || (params.sun_illuminance[0] - state.sent_numos.sun_illuminance[0])
                     .abs()
                     .max((params.sun_illuminance[1] - state.sent_numos.sun_illuminance[1]).abs())
-                    .max((params.sun_illuminance[2] - state.sent_numos.sun_illuminance[2]).abs());
-                // Respect Remix Plus `skyViewRebakeGranularityDeg` (~0.1 deg) + periodic 5s refresh.
-                if elev_diff < 0.05
-                    && rot_diff < 0.05
-                    && int_diff < 0.01
-                    && illum_diff < 0.05
-                    && now.wrapping_sub(state.last_send) < 5000
-                {
-                    return;
+                    .max((params.sun_illuminance[2] - state.sent_numos.sun_illuminance[2]).abs())
+                    >= 0.05;
+
+            let moon_dirty = state.config.sync_numos_moon
+                && (!state.numos_moon_init_sent
+                    || force_keepalive
+                    || params.moon_enabled != state.sent_numos.moon_enabled
+                    || (params.moon_enabled
+                        && ((params.moon_elevation_deg - state.sent_numos.moon_elevation_deg)
+                            .abs()
+                            >= 0.15
+                            || angular_delta_deg(
+                                params.moon_rotation_deg,
+                                state.sent_numos.moon_rotation_deg,
+                            ) >= 0.15
+                            || (params.moon_color[0] - state.sent_numos.moon_color[0])
+                                .abs()
+                                .max((params.moon_color[1] - state.sent_numos.moon_color[1]).abs())
+                                .max((params.moon_color[2] - state.sent_numos.moon_color[2]).abs())
+                                >= 0.03)));
+
+            let max3_delta = |a: [f32; 3], b: [f32; 3]| -> f32 {
+                (a[0] - b[0])
+                    .abs()
+                    .max((a[1] - b[1]).abs())
+                    .max((a[2] - b[2]).abs())
+            };
+            let atmo_dirty = state.config.sync_numos_atmosphere
+                && (!state.numos_atmo_sent
+                    || force_keepalive
+                    || (params.aerosol_density - state.sent_numos.aerosol_density).abs() >= 0.04
+                    || max3_delta(params.air_tint, state.sent_numos.air_tint) >= 0.02
+                    || max3_delta(params.aerosol_tint, state.sent_numos.aerosol_tint) >= 0.02
+                    || max3_delta(params.cloud_color, state.sent_numos.cloud_color) >= 0.02
+                    || max3_delta(params.ground_albedo, state.sent_numos.ground_albedo) >= 0.015
+                    || (params.sky_indirect_radiance_scale
+                        - state.sent_numos.sky_indirect_radiance_scale)
+                        .abs()
+                        >= 0.02
+                    || (params.sun_shadow_softness_deg - state.sent_numos.sun_shadow_softness_deg)
+                        .abs()
+                        >= 0.05);
+
+            // 3-second stability hysteresis on `rtx.weather.gameWeather` so transient flashes never ping-pong presets.
+            let mut weather_to_push: Option<&'static str> = None;
+            if state.config.sync_numos_weather {
+                if state.sent_weather.is_none() || mode_switched {
+                    weather_to_push = Some(params.weather_id);
+                    state.pending_weather = None;
+                } else if state.sent_weather != Some(params.weather_id) {
+                    if state.pending_weather != Some(params.weather_id) {
+                        state.pending_weather = Some(params.weather_id);
+                        state.pending_weather_since = now;
+                    } else if now.wrapping_sub(state.pending_weather_since) >= 3000 {
+                        weather_to_push = Some(params.weather_id);
+                        state.pending_weather = None;
+                    }
+                } else {
+                    state.pending_weather = None;
                 }
+            }
+
+            if !sun_dirty && !moon_dirty && !atmo_dirty && weather_to_push.is_none() {
+                return;
             }
 
             if !initialize_api(state) {
                 return;
             }
-            let force_keepalive = now.wrapping_sub(state.last_send) >= 5000;
             state.last_send = now;
 
             let mut ok = true;
             if !state.numos_time_cycle_disabled || force_keepalive {
                 ok = set_config_variable("rtx.atmosphere.timeCycleEnable", "False") && ok;
             }
-            let elev_str = format!("{:.4}", params.sun_elevation_deg);
-            let rot_str = format!("{:.4}", params.sun_rotation_deg);
-            let int_str = format!("{:.4}", params.sun_intensity);
-            let illum_str = format!(
-                "{:.4}, {:.4}, {:.4}",
-                params.sun_illuminance[0], params.sun_illuminance[1], params.sun_illuminance[2]
-            );
-            ok = set_config_variable("rtx.atmosphere.sunElevation", &elev_str) && ok;
-            ok = set_config_variable("rtx.atmosphere.sunRotation", &rot_str) && ok;
-            ok = set_config_variable("rtx.atmosphere.sunIntensity", &int_str) && ok;
-            ok = set_config_variable("rtx.atmosphere.sunIlluminance", &illum_str) && ok;
+            if sun_dirty {
+                let elev_str = format!("{:.4}", params.sun_elevation_deg);
+                let rot_str = format!("{:.4}", params.sun_rotation_deg);
+                let int_str = format!("{:.4}", params.sun_intensity);
+                let illum_str = format!(
+                    "{:.4}, {:.4}, {:.4}",
+                    params.sun_illuminance[0],
+                    params.sun_illuminance[1],
+                    params.sun_illuminance[2]
+                );
+                ok = set_config_variable("rtx.atmosphere.sunElevation", &elev_str) && ok;
+                ok = set_config_variable("rtx.atmosphere.sunRotation", &rot_str) && ok;
+                ok = set_config_variable("rtx.atmosphere.sunIntensity", &int_str) && ok;
+                ok = set_config_variable("rtx.atmosphere.sunIlluminance", &illum_str) && ok;
+            }
+            if moon_dirty {
+                if !state.numos_moon_init_sent || force_keepalive {
+                    let _ = set_config_variable("rtx.atmosphere.realMoonEnabled", "False");
+                    let _ = set_config_variable("rtx.atmosphere.moon1.enabled", "False");
+                    let diam_str = format!("{:.3}", params.moon_angular_diameter_deg);
+                    let phase_str = format!("{:.3}", params.moon_phase);
+                    let _ = set_config_variable("rtx.atmosphere.moon0.angularDiameter", &diam_str);
+                    let _ = set_config_variable("rtx.atmosphere.moon0.phase", &phase_str);
+                }
+                let _ = set_config_variable(
+                    "rtx.atmosphere.moon0.enabled",
+                    if params.moon_enabled { "True" } else { "False" },
+                );
+                if params.moon_enabled {
+                    let m_elev = format!("{:.3}", params.moon_elevation_deg);
+                    let m_rot = format!("{:.3}", params.moon_rotation_deg);
+                    let m_col = format!(
+                        "{:.3}, {:.3}, {:.3}",
+                        params.moon_color[0], params.moon_color[1], params.moon_color[2]
+                    );
+                    let _ = set_config_variable("rtx.atmosphere.moon0.elevation", &m_elev);
+                    let _ = set_config_variable("rtx.atmosphere.moon0.rotation", &m_rot);
+                    let _ = set_config_variable("rtx.atmosphere.moon0.color", &m_col);
+                }
+                state.numos_moon_init_sent = true;
+            }
+            if atmo_dirty {
+                let aer_str = format!("{:.3}", params.aerosol_density);
+                let air_tint_str = format!(
+                    "{:.4}, {:.4}, {:.4}",
+                    params.air_tint[0], params.air_tint[1], params.air_tint[2]
+                );
+                let aero_tint_str = format!(
+                    "{:.4}, {:.4}, {:.4}",
+                    params.aerosol_tint[0], params.aerosol_tint[1], params.aerosol_tint[2]
+                );
+                let cloud_col_str = format!(
+                    "{:.4}, {:.4}, {:.4}",
+                    params.cloud_color[0], params.cloud_color[1], params.cloud_color[2]
+                );
+                let gnd_str = format!(
+                    "{:.4}, {:.4}, {:.4}",
+                    params.ground_albedo[0], params.ground_albedo[1], params.ground_albedo[2]
+                );
+                let ind_str = format!("{:.3}", params.sky_indirect_radiance_scale);
+                let soft_str = format!("{:.3}", params.sun_shadow_softness_deg);
+                let _ = set_config_variable("rtx.atmosphere.aerosolDensity", &aer_str);
+                let _ = set_config_variable("rtx.atmosphere.airTint", &air_tint_str);
+                let _ = set_config_variable("rtx.atmosphere.aerosolTint", &aero_tint_str);
+                let _ = set_config_variable("rtx.atmosphere.cloudColor", &cloud_col_str);
+                let _ = set_config_variable("rtx.atmosphere.groundAlbedo", &gnd_str);
+                let _ = set_config_variable("rtx.atmosphere.skyIndirectRadianceScale", &ind_str);
+                let _ = set_config_variable("rtx.atmosphere.sunShadowSoftnessDeg", &soft_str);
+                state.numos_atmo_sent = true;
+            }
+            if let Some(wid) = weather_to_push {
+                if set_config_variable("rtx.weather.gameWeather", wid) {
+                    if state.sent_weather != Some(wid) {
+                        log_msg!(
+                            "[V19-SUN-NUMOS] gameWeather={} (elev={:.1} aerosol={:.2} moon={})\n",
+                            wid,
+                            params.sun_elevation_deg,
+                            params.aerosol_density,
+                            params.moon_enabled as i32
+                        );
+                    }
+                    state.sent_weather = Some(wid);
+                }
+            }
 
             if ok {
                 state.sent_numos = params;
@@ -775,14 +1220,14 @@ pub fn update_sun_bridge() {
                 state.updates += 1;
                 state.live_status.updates = state.updates;
                 state.live_status.numos_updates = state.numos_updates;
-                if u < 4 || source_changed || state.numos_updates % 120 == 0 {
+                if u < 4 || source_changed || mode_switched || state.numos_updates % 120 == 0 {
                     let layer = if capabilities().needs_user_layer_prefix {
                         "user_prefix"
                     } else {
                         "default"
                     };
                     log_msg!(
-                        "[V19-SUN-NUMOS] skyMode={} source={} elev={:.2} (raw={:.2}) rot={:.2} intensity={:.3} illuminance={:.2},{:.2},{:.2} timeCycle=False fallback=0 updates={} layer={}\n",
+                        "[V19-SUN-NUMOS] skyMode={} source={} elev={:.2} (raw={:.2}) rot={:.2} intensity={:.3} illuminance={:.2},{:.2},{:.2} airTint={:.2},{:.2},{:.2} aeroTint={:.2},{:.2},{:.2} cloud={:.2},{:.2},{:.2} moon={}({:.1}°) aerosol={:.2} weather={} timeCycle=False fallback=0 updates={} layer={}\n",
                         mode,
                         active_source.label(),
                         params.sun_elevation_deg,
@@ -792,6 +1237,19 @@ pub fn update_sun_bridge() {
                         params.sun_illuminance[0],
                         params.sun_illuminance[1],
                         params.sun_illuminance[2],
+                        params.air_tint[0],
+                        params.air_tint[1],
+                        params.air_tint[2],
+                        params.aerosol_tint[0],
+                        params.aerosol_tint[1],
+                        params.aerosol_tint[2],
+                        params.cloud_color[0],
+                        params.cloud_color[1],
+                        params.cloud_color[2],
+                        params.moon_enabled as i32,
+                        params.moon_elevation_deg,
+                        params.aerosol_density,
+                        params.weather_id,
                         state.numos_updates,
                         layer
                     );
@@ -825,22 +1283,40 @@ pub fn update_sun_bridge() {
             return;
         }
 
-        // === ORIGINAL SKYBOX MODE (rtx.skyMode == 0) — UNCHANGED BEHAVIOR ===
+        // === ORIGINAL SKYBOX MODE (rtx.skyMode == 0) ===
         state.live_status.numos_active = false;
-        state.live_status.sync_active = active_source != SunSource::None;
         state.fallback_disabled_for_numos = false;
 
+        // Instant restore when switching Numos -> Original even if the user paused inside Remix UI
+        // (no fresh skydome draw in the last 2s): re-enable fallback sun immediately from cached pose!
         if active_source == SunSource::None {
-            if state.have_skydome && !state.stale_reported {
-                log_msg!("[V19-SUN] No sky draw for 2s; holding last original-sky light (cutscene/interior/loading)\n");
-                state.stale_reported = true;
+            if (switched_numos_to_original || !state.have_sent) && state.have_last_valid {
+                active_source = SunSource::Skydome;
+                active_pose = state.last_valid_pose;
+                active_scaled_rad = state.last_valid_scaled_rad;
+            } else if switched_numos_to_original && state.config.enable_fallback {
+                if initialize_api(state) {
+                    let _ = set_config_variable("rtx.fallbackLightType", "0");
+                    if set_config_variable("rtx.fallbackLightMode", "2") {
+                        state.owns_fallback = true;
+                    }
+                }
+                state.live_status.sync_active = false;
+                return;
+            } else {
+                state.live_status.sync_active = false;
+                if state.have_skydome && !state.stale_reported {
+                    log_msg!("[V19-SUN] No sky draw for 2s; holding last original-sky light (cutscene/interior/loading)\n");
+                    state.stale_reported = true;
+                }
+                return;
             }
+        }
+        state.live_status.sync_active = true;
+        if !mode_switched && state.last_send != 0 && now.wrapping_sub(state.last_send) < 250 {
             return;
         }
-        if now.wrapping_sub(state.last_send) < 250 {
-            return;
-        }
-        if state.have_sent {
+        if state.have_sent && !mode_switched {
             let mut difference = 0.0f32;
             for i in 0..3 {
                 difference += (active_pose.ray[i] - state.sent.ray[i]).abs()
@@ -882,7 +1358,7 @@ pub fn update_sun_bridge() {
             let u = state.updates;
             state.updates += 1;
             state.live_status.updates = state.updates;
-            if u < 4 || state.updates % 120 == 0 {
+            if u < 4 || mode_switched || state.updates % 120 == 0 {
                 let layer = if capabilities().needs_user_layer_prefix {
                     "user_prefix"
                 } else {
@@ -918,14 +1394,26 @@ pub fn update_sun_bridge() {
             }
         }
     });
+    if need_atmo_resync {
+        force_atmosphere_resync();
+    }
+    if need_nrc_reset {
+        request_nrc_history_reset();
+    }
 }
 
 pub fn reset_sun_observation() {
     with_sun_state(|state| {
         state.have_skydome = false;
+        state.skydome_palette = None;
         state.have_sent = false;
         state.have_sent_numos = false;
         state.numos_time_cycle_disabled = false;
+        state.numos_moon_init_sent = false;
+        state.numos_atmo_sent = false;
+        state.sent_weather = None;
+        state.pending_weather = None;
+        state.last_send = 0;
         state.stale_reported = false;
         state.tod_fallback_logged = false;
         state.last_source = SunSource::None;

@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const GENERIC_READ: u32 = 0x8000_0000;
-const SKY_READER_MAGIC: u32 = 0x1953_5950;
+const SKY_READER_MAGIC: u32 = 0x1953_5951;
 
 // Verified Remix Plus v1 runtime (`.trex/d3d9.dll`)
 const RUNTIME_V1_SHA256: &str =
@@ -74,6 +74,28 @@ const LAYOUT_GTA4_1_8_0: SkyModeLayout = SkyModeLayout {
     check_bytes: [0x83, 0x3D, 0x99, 0xAA, 0x6A, 0x0F, 0x01],
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RtEnableLayout {
+    value_rva: usize,
+    check_rva: usize,
+    check_bytes: [u8; 7],
+}
+
+const RT_LAYOUT_V2_0_0: RtEnableLayout = RtEnableLayout {
+    // RtxOptions::enableRaytracing object at 0x0DAE4B90 (name ptr at 0x0DAE4BC0),
+    // live bool value at obj + 0x58 = name + 0x28 = 0x0DAE4BE8.
+    // Confirmed at 0x2B276: `C6 05 6B 99 AB 0D 01` (`mov byte ptr [rip+0x0DAB996B], 1`).
+    value_rva: 0x0DAE_4BE8,
+    check_rva: 0x0002_B276,
+    check_bytes: [0xC6, 0x05, 0x6B, 0x99, 0xAB, 0x0D, 0x01],
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RuntimeLayout {
+    sky: SkyModeLayout,
+    rt_enable: Option<RtEnableLayout>,
+}
+
 #[repr(C)]
 struct SkyReaderState {
     magic: u32,
@@ -83,9 +105,10 @@ struct SkyReaderState {
     status: u32,
     sky_mode: i32,
     server_pid: u32,
+    rt_enabled: i32,
 }
 
-const _: () = assert!(std::mem::size_of::<SkyReaderState>() == 28);
+const _: () = assert!(std::mem::size_of::<SkyReaderState>() == 32);
 
 struct OwnedHandle(HANDLE);
 
@@ -230,6 +253,13 @@ fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
 fn read_i32_le(buf: &[u8], off: usize) -> Option<i32> {
     let b = buf.get(off..off + 4)?;
     Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    let b = buf.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
@@ -430,18 +460,276 @@ fn discover_layout_from_pe(path: &str) -> Option<SkyModeLayout> {
     )
 }
 
-fn resolve_runtime_layout(path: &str) -> Option<SkyModeLayout> {
+/// Strict read-only PE RIP-relative AOB scanner for `RtxOptions::enableRaytracing` (`bool`)
+/// in 64-bit Remix Plus v2.x runtimes:
+/// 1. Matches the static `RtxOptionImpl` descriptor in `.data`: `[name_ptr = img_base + "enableRaytracing",
+///    category_ptr = img_base + "rtx"]`.
+/// 2. Computes `value_rva = name_ptr_rva + 0x28` (`obj_start + 0x58`).
+/// 3. Confirms a `.text` initializer or read (`C6 05 disp32 01`, `0F B6 [modrm=05] disp32`, or
+///    `80 3D disp32 imm8`) referencing `value_rva` exactly.
+fn discover_rt_layout_from_sections(
+    image_base: u64,
+    text_va: u32,
+    text: &[u8],
+    enable_rt_rvas: &[usize],
+    rtx_cat_rvas: &[usize],
+    data_va: u32,
+    data_raw: &[u8],
+) -> Option<RtEnableLayout> {
+    if enable_rt_rvas.is_empty() || rtx_cat_rvas.is_empty() || data_raw.len() < 0x30 {
+        return None;
+    }
+    let tva = text_va as usize;
+    let tlen = text.len();
+    let dva = data_va as usize;
+    let mut candidate_vals = Vec::new();
+
+    for &opt_rva in enable_rt_rvas {
+        let needle = image_base.wrapping_add(opt_rva as u64).to_le_bytes();
+        let mut pos = 0usize;
+        while let Some(hit) = find_subslice(data_raw, &needle, pos) {
+            if (hit & 7) == 0 && hit + 16 <= data_raw.len() {
+                if let Some(cat_ptr) = read_u64_le(data_raw, hit + 8) {
+                    let cat_match = rtx_cat_rvas
+                        .iter()
+                        .any(|&cr| image_base.wrapping_add(cr as u64) == cat_ptr);
+                    if cat_match {
+                        let val_rva = dva + hit + 0x28;
+                        if !candidate_vals.contains(&val_rva) {
+                            candidate_vals.push(val_rva);
+                        }
+                    }
+                }
+            }
+            pos = hit + 8;
+        }
+    }
+
+    for value_rva in candidate_vals {
+        // Prefer exact default-true initializer: `mov byte ptr [rip + disp32], 1` (`C6 05 disp32 01`)
+        for i in 0..tlen.saturating_sub(7) {
+            if text[i] == 0xC6 && text[i + 1] == 0x05 && text[i + 6] == 0x01 {
+                let disp = read_i32_le(text, i + 2)? as isize;
+                if (tva + i + 7).wrapping_add_signed(disp) == value_rva {
+                    let mut check_bytes = [0u8; 7];
+                    check_bytes.copy_from_slice(&text[i..i + 7]);
+                    return Some(RtEnableLayout {
+                        value_rva,
+                        check_rva: tva + i,
+                        check_bytes,
+                    });
+                }
+            }
+        }
+        // Fallback: `movzx r32, byte ptr [rip + disp32]` (`0F B6 modrm disp32`) or `cmp byte ptr [rip+disp], imm8`
+        for i in 0..tlen.saturating_sub(7) {
+            let matched = if text[i] == 0x0F && text[i + 1] == 0xB6 && (text[i + 2] & 0xC7) == 0x05
+            {
+                let disp = read_i32_le(text, i + 3)? as isize;
+                (tva + i + 7).wrapping_add_signed(disp) == value_rva
+            } else if text[i] == 0x80 && text[i + 1] == 0x3D {
+                let disp = read_i32_le(text, i + 2)? as isize;
+                (tva + i + 7).wrapping_add_signed(disp) == value_rva
+            } else {
+                false
+            };
+            if matched {
+                let mut check_bytes = [0u8; 7];
+                check_bytes.copy_from_slice(&text[i..i + 7]);
+                return Some(RtEnableLayout {
+                    value_rva,
+                    check_rva: tva + i,
+                    check_bytes,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn discover_rt_layout_from_pe(path: &str) -> Option<RtEnableLayout> {
+    let mut file = File::open(path).ok()?;
+    let mut hdr = vec![0u8; 4096];
+    let n = file.read(&mut hdr).ok()?;
+    if n < 0x100 || &hdr[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = read_u32_le(&hdr, 0x3C)? as usize;
+    if e_lfanew + 0x100 > n || &hdr[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sec = read_u16_le(&hdr, e_lfanew + 6)? as usize;
+    let opt_sz = read_u16_le(&hdr, e_lfanew + 20)? as usize;
+    if read_u16_le(&hdr, e_lfanew + 24)? != 0x20B {
+        return None;
+    }
+    let image_base = read_u64_le(&hdr, e_lfanew + 24 + 24)?;
+    let sec_off = e_lfanew + 24 + opt_sz;
+    if sec_off + num_sec * 40 > hdr.len() {
+        return None;
+    }
+    let (mut text_sec, mut rdata_sec, mut data_sec) = (None, None, None);
+    for i in 0..num_sec {
+        let base = sec_off + i * 40;
+        let mut name = [0u8; 8];
+        name.copy_from_slice(&hdr[base..base + 8]);
+        let sec = PeSection {
+            name,
+            vsize: read_u32_le(&hdr, base + 8)?,
+            va: read_u32_le(&hdr, base + 12)?,
+            raw_size: read_u32_le(&hdr, base + 16)?,
+            raw_off: read_u32_le(&hdr, base + 20)?,
+        };
+        if sec.is_named(b".text") {
+            text_sec = Some(sec);
+        } else if sec.is_named(b".rdata") {
+            rdata_sec = Some(sec);
+        } else if sec.is_named(b".data") {
+            data_sec = Some(sec);
+        }
+    }
+    let (ts, rs, ds) = (text_sec?, rdata_sec?, data_sec?);
+    if ts.raw_size == 0
+        || ts.raw_size > 32 * 1024 * 1024
+        || rs.raw_size == 0
+        || rs.raw_size > 260 * 1024 * 1024
+        || ds.raw_size == 0
+        || ds.raw_size > 32 * 1024 * 1024
+    {
+        return None;
+    }
+    let mut text = vec![0u8; ts.raw_size as usize];
+    file.seek(SeekFrom::Start(ts.raw_off as u64)).ok()?;
+    file.read_exact(&mut text).ok()?;
+
+    let mut data_raw = vec![0u8; ds.raw_size as usize];
+    file.seek(SeekFrom::Start(ds.raw_off as u64)).ok()?;
+    file.read_exact(&mut data_raw).ok()?;
+
+    let mut enable_rt_rvas = Vec::new();
+    let mut rtx_cat_rvas = Vec::new();
+    let chunk_size = 4 * 1024 * 1024usize;
+    let mut buf = vec![0u8; chunk_size + 32];
+    let mut offset = 0usize;
+    let total_rdata = rs.raw_size as usize;
+    // Scan only first 16 MiB if already found both, else continue cleanly in 4 MiB chunks.
+    while offset < total_rdata {
+        let to_read = (total_rdata - offset).min(chunk_size);
+        file.seek(SeekFrom::Start(rs.raw_off as u64 + offset as u64)).ok()?;
+        file.read_exact(&mut buf[..to_read]).ok()?;
+        let slice = &buf[..to_read];
+        let mut p = 0usize;
+        while enable_rt_rvas.len() < 8 {
+            let Some(hit) = find_subslice(slice, b"\0enableRaytracing\0", p) else {
+                break;
+            };
+            let rva = rs.va as usize + offset + hit + 1;
+            if !enable_rt_rvas.contains(&rva) {
+                enable_rt_rvas.push(rva);
+            }
+            p = hit + 1;
+        }
+        let mut q = 0usize;
+        while rtx_cat_rvas.len() < 16 {
+            let Some(hit) = find_subslice(slice, b"\0rtx\0", q) else {
+                break;
+            };
+            let rva = rs.va as usize + offset + hit + 1;
+            if !rtx_cat_rvas.contains(&rva) {
+                rtx_cat_rvas.push(rva);
+            }
+            q = hit + 1;
+        }
+        if !enable_rt_rvas.is_empty() && !rtx_cat_rvas.is_empty() && offset >= 4 * 1024 * 1024 {
+            if let Some(found) = discover_rt_layout_from_sections(
+                image_base,
+                ts.va,
+                &text,
+                &enable_rt_rvas,
+                &rtx_cat_rvas,
+                ds.va,
+                &data_raw,
+            ) {
+                return Some(found);
+            }
+        }
+        if to_read < chunk_size {
+            break;
+        }
+        offset += chunk_size - 32;
+    }
+    discover_rt_layout_from_sections(
+        image_base,
+        ts.va,
+        &text,
+        &enable_rt_rvas,
+        &rtx_cat_rvas,
+        ds.va,
+        &data_raw,
+    )
+}
+
+fn resolve_runtime_layout(path: &str) -> Option<RuntimeLayout> {
     let hex = compute_sha256_hex(path)?;
     if hex == RUNTIME_V2_0_0_SHA256 {
-        return Some(LAYOUT_V2_0_0);
+        return Some(RuntimeLayout {
+            sky: LAYOUT_V2_0_0,
+            rt_enable: Some(RT_LAYOUT_V2_0_0),
+        });
     }
     if hex == RUNTIME_V1_SHA256 {
-        return Some(LAYOUT_V1);
+        return Some(RuntimeLayout {
+            sky: LAYOUT_V1,
+            rt_enable: discover_rt_layout_from_pe(path),
+        });
     }
     if hex == RUNTIME_GTA4_1_8_0_SHA256 {
-        return Some(LAYOUT_GTA4_1_8_0);
+        return Some(RuntimeLayout {
+            sky: LAYOUT_GTA4_1_8_0,
+            rt_enable: discover_rt_layout_from_pe(path),
+        });
     }
-    discover_layout_from_pe(path)
+    let sky = discover_layout_from_pe(path)?;
+    let rt_enable = discover_rt_layout_from_pe(path);
+    Some(RuntimeLayout { sky, rt_enable })
+}
+
+fn read_rt_enabled(process: HANDLE, base: usize, value_rva: usize, out: &mut i32) -> bool {
+    let mut first: u8 = 0xFF;
+    let mut second: u8 = 0xFE;
+    let mut bytes: usize = 0;
+    let address = base.wrapping_add(value_rva) as *const c_void;
+    unsafe {
+        if ReadProcessMemory(process, address, (&mut first as *mut u8).cast(), 1, &mut bytes) != 0
+            && bytes == 1
+            && ReadProcessMemory(process, address, (&mut second as *mut u8).cast(), 1, &mut bytes)
+                != 0
+            && bytes == 1
+            && first == second
+            && first <= 1
+        {
+            *out = first as i32;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn verify_loaded_bytes(process: HANDLE, base: usize, check_rva: usize, expected: &[u8; 7]) -> bool {
+    let mut bytes = [0u8; 7];
+    let mut count: usize = 0;
+    unsafe {
+        ReadProcessMemory(
+            process,
+            base.wrapping_add(check_rva) as *const c_void,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut count,
+        ) != 0
+            && count == bytes.len()
+            && &bytes == expected
+    }
 }
 
 fn read_mode(process: HANDLE, base: usize, value_rva: usize, mode: &mut i32) -> bool {
@@ -551,10 +839,12 @@ fn run() -> u8 {
     let mut server_pid: u32 = 0;
     let mut last_search: u32 = 0;
     let mut status: u32 = 0;
-    let mut active_layout: Option<SkyModeLayout> = None;
+    let mut active_sky: Option<SkyModeLayout> = None;
+    let mut active_rt: Option<RtEnableLayout> = None;
 
     unsafe {
-        while WaitForSingleObject(game.0, 200) == WAIT_TIMEOUT {
+        // 33 ms (~30 Hz) polling makes Numos <-> Original sky and RT ON <-> OFF toggles crisp.
+        while WaitForSingleObject(game.0, 33) == WAIT_TIMEOUT {
             let now = GetTickCount();
             let client_tick = (*state).client_tick.load(Ordering::SeqCst) as u32;
             if now.wrapping_sub(client_tick) > 15000 {
@@ -565,13 +855,15 @@ fn run() -> u8 {
                 base = 0;
                 server_pid = 0;
                 status = 0;
-                active_layout = None;
+                active_sky = None;
+                active_rt = None;
             }
             if !server.is_valid() && now.wrapping_sub(last_search) >= 2000 {
                 last_search = now;
                 let mut matches = 0u32;
                 status = 0;
-                active_layout = None;
+                active_sky = None;
+                active_rt = None;
                 let snapshot = OwnedHandle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
                 let mut process: PROCESSENTRY32W = std::mem::zeroed();
                 process.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -621,8 +913,11 @@ fn run() -> u8 {
                     if !server.is_valid() {
                         status = 4;
                     } else if let Some(layout) = resolve_runtime_layout(&expected) {
-                        if verify_loaded_layout(server.0, base, layout) {
-                            active_layout = Some(layout);
+                        if verify_loaded_layout(server.0, base, layout.sky) {
+                            active_sky = Some(layout.sky);
+                            active_rt = layout.rt_enable.filter(|rt| {
+                                verify_loaded_bytes(server.0, base, rt.check_rva, &rt.check_bytes)
+                            });
                             status = 1;
                         } else {
                             status = 2;
@@ -636,12 +931,17 @@ fn run() -> u8 {
                 }
             }
             let mut mode: i32 = -1;
+            let mut rt_enabled: i32 = -1;
             let mut current_status = status;
             if status == 1 {
-                let ok = active_layout
+                let ok = active_sky
                     .is_some_and(|l| read_mode(server.0, base, l.value_rva, &mut mode));
                 if !ok {
                     current_status = 4;
+                } else if let Some(rt) = active_rt {
+                    if !read_rt_enabled(server.0, base, rt.value_rva, &mut rt_enabled) {
+                        rt_enabled = -1;
+                    }
                 }
             }
             (*state).sequence.fetch_add(1, Ordering::SeqCst);
@@ -649,6 +949,7 @@ fn run() -> u8 {
             std::ptr::write_volatile(&mut (*state).status, current_status);
             std::ptr::write_volatile(&mut (*state).sky_mode, mode);
             std::ptr::write_volatile(&mut (*state).server_pid, server_pid);
+            std::ptr::write_volatile(&mut (*state).rt_enabled, rt_enabled);
             (*state).sequence.fetch_add(1, Ordering::SeqCst);
         }
         UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -737,21 +1038,69 @@ mod tests {
             assert_eq!(live.check_rva, LAYOUT_V2_0_0.check_rva);
             assert_eq!(live.check_bytes, LAYOUT_V2_0_0.check_bytes);
             let resolved = resolve_runtime_layout(v2_dll).expect("SHA-256 fast path");
-            assert_eq!(resolved, LAYOUT_V2_0_0);
+            assert_eq!(resolved.sky, LAYOUT_V2_0_0);
+            assert_eq!(resolved.rt_enable, Some(RT_LAYOUT_V2_0_0));
+            let live_rt = discover_rt_layout_from_pe(v2_dll)
+                .expect("PE AOB discovery must find enableRaytracing in Remix Plus v2.0.0 d3d9.dll");
+            assert_eq!(live_rt, RT_LAYOUT_V2_0_0);
         }
 
-        // If the GTA IV RTX Remix 1.8.0 runtime is installed in the live game folder, verify it too.
-        let gta4_dll = r"E:\Prototype (2009)\Prototype\.trex\d3d9.dll";
-        if std::path::Path::new(gta4_dll).exists()
-            && compute_sha256_hex(gta4_dll).as_deref() == Some(RUNTIME_GTA4_1_8_0_SHA256)
-        {
-            let live = discover_layout_from_pe(gta4_dll)
-                .expect("PE AOB discovery must find skyMode in GTA IV 1.8.0 d3d9.dll");
-            assert_eq!(live.value_rva, LAYOUT_GTA4_1_8_0.value_rva);
-            assert_eq!(live.check_rva, LAYOUT_GTA4_1_8_0.check_rva);
-            assert_eq!(live.check_bytes, LAYOUT_GTA4_1_8_0.check_bytes);
-            let resolved = resolve_runtime_layout(gta4_dll).expect("GTA4 SHA-256 fast path");
-            assert_eq!(resolved, LAYOUT_GTA4_1_8_0);
+        // Verify live game folder Remix Plus v2.0.0 runtime if present.
+        let live_dll = r"E:\Prototype (2009)\Prototype\.trex\d3d9.dll";
+        if std::path::Path::new(live_dll).exists() {
+            let sha = compute_sha256_hex(live_dll);
+            if sha.as_deref() == Some(RUNTIME_V2_0_0_SHA256) {
+                let live_rt = discover_rt_layout_from_pe(live_dll)
+                    .expect("PE AOB discovery must find enableRaytracing in live d3d9.dll");
+                assert_eq!(live_rt, RT_LAYOUT_V2_0_0);
+            } else if sha.as_deref() == Some(RUNTIME_GTA4_1_8_0_SHA256) {
+                let live = discover_layout_from_pe(live_dll)
+                    .expect("PE AOB discovery must find skyMode in GTA IV 1.8.0 d3d9.dll");
+                assert_eq!(live.value_rva, LAYOUT_GTA4_1_8_0.value_rva);
+                assert_eq!(live.check_rva, LAYOUT_GTA4_1_8_0.check_rva);
+                assert_eq!(live.check_bytes, LAYOUT_GTA4_1_8_0.check_bytes);
+                let resolved = resolve_runtime_layout(live_dll).expect("GTA4 SHA-256 fast path");
+                assert_eq!(resolved.sky, LAYOUT_GTA4_1_8_0);
+            }
         }
+
+        // Synthetic enableRaytracing AOB & read_rt_enabled check.
+        let img_base = 0x1_8000_0000u64;
+        let opt_rva = 0x10_100usize;
+        let cat_rva = 0x10_200usize;
+        let syn_data_va = 0x20_000u32;
+        let mut syn_data = vec![0u8; 0x100];
+        syn_data[0x40..0x48].copy_from_slice(&(img_base + opt_rva as u64).to_le_bytes());
+        syn_data[0x48..0x50].copy_from_slice(&(img_base + cat_rva as u64).to_le_bytes());
+        let syn_val_rva = syn_data_va as usize + 0x40 + 0x28;
+        let mut syn_text = vec![0x90u8; 0x80];
+        let d_rt = (syn_val_rva as i32) - ((text_va + 0x20 + 7) as i32);
+        syn_text[0x20..0x22].copy_from_slice(&[0xC6, 0x05]);
+        syn_text[0x22..0x26].copy_from_slice(&d_rt.to_le_bytes());
+        syn_text[0x26] = 0x01;
+        let rt_found = discover_rt_layout_from_sections(
+            img_base,
+            text_va,
+            &syn_text,
+            &[opt_rva],
+            &[cat_rva],
+            syn_data_va,
+            &syn_data,
+        )
+        .expect("should discover synthetic enableRaytracing layout");
+        assert_eq!(rt_found.value_rva, syn_val_rva);
+        assert_eq!(rt_found.check_rva, (text_va + 0x20) as usize);
+
+        let mut rt_flag: u8 = 1;
+        let mut rt_out: i32 = -1;
+        let cur_proc = unsafe { GetCurrentProcess() };
+        let rt_base = (&rt_flag as *const u8 as usize).wrapping_sub(RT_LAYOUT_V2_0_0.value_rva);
+        assert!(read_rt_enabled(cur_proc, rt_base, RT_LAYOUT_V2_0_0.value_rva, &mut rt_out));
+        assert_eq!(rt_out, 1);
+        unsafe { std::ptr::write_volatile(&mut rt_flag, 0) };
+        assert!(read_rt_enabled(cur_proc, rt_base, RT_LAYOUT_V2_0_0.value_rva, &mut rt_out));
+        assert_eq!(rt_out, 0);
+        unsafe { std::ptr::write_volatile(&mut rt_flag, 2) };
+        assert!(!read_rt_enabled(cur_proc, rt_base, RT_LAYOUT_V2_0_0.value_rva, &mut rt_out));
     }
 }

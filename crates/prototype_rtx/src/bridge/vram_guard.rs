@@ -7,10 +7,16 @@
 // `IUnknown::Release()` guarantees GPU/bridge completion even under DLSS Frame Generation
 // and transient `buildBLAS` GPU stalls while keeping VRAM strictly bounded.
 
-use crate::bridge::facade_glow::{facade_glow_vram_stats, trim_stale_facade_glow};
-use crate::bridge::particle_atlas::{particle_atlas_vram_stats, trim_stale_particle_atlases};
+use crate::bridge::facade_glow::{
+    facade_glow_vram_stats, touch_facade_glow_frames, trim_stale_facade_glow,
+};
+use crate::bridge::particle_atlas::{
+    particle_atlas_vram_stats, touch_particle_atlas_frames, trim_stale_particle_atlases,
+};
 use crate::bridge::texture_bridge::solid_paint_texture_count;
-use crate::bridge::vehicle_paint::{trim_stale_vehicle_paint, vehicle_paint_vram_stats};
+use crate::bridge::vehicle_paint::{
+    touch_vehicle_paint_frames, trim_stale_vehicle_paint, vehicle_paint_vram_stats,
+};
 use crate::bridge::vertex_range_guard::{trim_stale_vertex_range_buffers, vertex_range_vram_stats};
 use crate::ffi::d3d9::{
     com_add_ref, com_release, IDirect3DIndexBuffer9, IDirect3DVertexBuffer9, IUnknown,
@@ -172,13 +178,39 @@ impl PluginVramSnapshot {
     }
 }
 
+/// Pure signed-wrapping staleness check: returns `true` only when `current_frame` is strictly
+/// ahead of `last_used_frame` (prevents wrap-around or clock-inversion false evictions) by at
+/// least `max_idle_frames`.
+#[inline]
+pub const fn is_frame_age_stale(
+    current_frame: u32,
+    last_used_frame: u32,
+    max_idle_frames: u32,
+) -> bool {
+    let age = current_frame.wrapping_sub(last_used_frame);
+    (age as i32) > 0 && age >= max_idle_frames
+}
+
+/// Pure monotonic frame base selector for deferred COM retirement so a lagging subsystem frame
+/// counter can never shorten `delay_frames` below the live global frame counter.
+#[inline]
+pub const fn effective_retire_base_frame(caller_frame: u32, global_frame: u32) -> u32 {
+    if (global_frame.wrapping_sub(caller_frame) as i32) > 0 {
+        global_frame
+    } else {
+        caller_frame
+    }
+}
+
 /// Schedules a COM pointer for release once `current_frame` advances by `delay_frames`.
 /// Ownership of one COM reference transfers into this queue.
 pub unsafe fn defer_com_release<T>(ptr: *mut T, current_frame: u32, delay_frames: u32) {
     if ptr.is_null() {
         return;
     }
-    let retire_after = current_frame.wrapping_add(delay_frames.max(1));
+    let global = CURRENT_FRAME.load(Ordering::Relaxed);
+    let base_frame = effective_retire_base_frame(current_frame, global);
+    let retire_after = base_frame.wrapping_add(delay_frames.max(1));
     RETIRE_QUEUE.write().push_back(RetiredEntry {
         retire_after_frame: retire_after,
         ptr: ptr as usize,
@@ -396,6 +428,30 @@ pub fn pending_deferred_releases() -> u32 {
 
 pub fn current_vram_frame() -> u32 {
     CURRENT_FRAME.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_current_vram_frame(frame: u32) {
+    CURRENT_FRAME.store(frame, Ordering::Relaxed);
+}
+
+/// Refreshes timestamps on all warm plugin texture caches when returning from vanilla D3D9
+/// passthrough (`rtx.enableRaytracing = False -> True`) so previously baked facades, vehicle
+/// paints, and particle atlases remain valid without triggering re-bake stalls or 300-frame wipes.
+pub fn touch_plugin_caches_for_resume(current_frame: u32) {
+    CURRENT_FRAME.store(current_frame, Ordering::Relaxed);
+    touch_facade_glow_frames(current_frame);
+    touch_vehicle_paint_frames(current_frame);
+    touch_particle_atlas_frames(current_frame);
+    reset_heavy_texture_budget();
+}
+
+/// Frame pump used while clean vanilla D3D9 passthrough is active (`rtx.enableRaytracing = False`).
+/// Drains pending deferred COM releases and prior RT pinned game buffers without trimming warm
+/// plugin texture caches (otherwise high vanilla FPS trips the 1800-frame idle threshold in ~7 s).
+pub unsafe fn vram_guard_vanilla_frame(current_frame: u32) {
+    pump_deferred_releases(current_frame);
+    pump_pinned_game_buffers(current_frame);
 }
 
 /// Arms the transition cooldown window (never shortens an existing longer cooldown).

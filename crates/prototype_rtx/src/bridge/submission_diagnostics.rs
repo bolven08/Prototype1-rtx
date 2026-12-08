@@ -253,7 +253,10 @@ unsafe extern "system" fn on_get_data(
     flags: DWORD,
 ) -> HRESULT {
     let orig: GetDataFn = std::mem::transmute(ORIGINAL_GET_DATA.load(Ordering::Acquire));
-    if !THROTTLE_ENABLED.load(Ordering::Relaxed) || query.is_null() {
+    if !THROTTLE_ENABLED.load(Ordering::Relaxed)
+        || crate::bridge::sun_bridge::is_vanilla_passthrough_active()
+        || query.is_null()
+    {
         return orig(query, data, size, flags);
     }
 

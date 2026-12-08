@@ -451,3 +451,295 @@ pub unsafe fn describe_code_addr(addr: *const c_void) -> String {
     let base_name = full.rsplit(['\\', '/']).next().unwrap_or(full);
     format!("{:p} ({}+0x{:X})", addr, base_name, rva)
 }
+
+/// Discovered Remix Bridge COM vtable method RVAs inside `d3d9.dll` (resolved directly from
+/// in-memory MSVC x86 RTTI without calling `Direct3DCreate9` or creating a dummy D3D9 device).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemixBridgeVtableTargets {
+    pub create_device: Option<usize>,
+    pub create_device_ex: Option<usize>,
+    pub present: [Option<usize>; 2],
+    pub present_ex: [Option<usize>; 2],
+    pub begin_scene: [Option<usize>; 2],
+    pub swapchain_present: Option<usize>,
+}
+
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+#[derive(Clone, Copy)]
+struct Pe32Sec {
+    va: usize,
+    size: usize,
+    chars: u32,
+}
+
+fn parse_pe32_mapped_sections(image: &[u8]) -> Option<(usize, Vec<Pe32Sec>)> {
+    if image.len() < 0x100 || &image[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = read_u32_le(image, 0x3C)? as usize;
+    if e_lfanew.saturating_add(24 + 96) > image.len() || &image[e_lfanew..e_lfanew + 4] != b"PE\0\0"
+    {
+        return None;
+    }
+    let machine = read_u16_le(image, e_lfanew + 4)?;
+    if machine != 0x014C {
+        return None;
+    }
+    let num_secs = read_u16_le(image, e_lfanew + 6)? as usize;
+    let opt_size = read_u16_le(image, e_lfanew + 20)? as usize;
+    let opt = e_lfanew + 24;
+    if read_u16_le(image, opt)? != 0x010B || num_secs == 0 || num_secs > 96 {
+        return None;
+    }
+    let size_of_image = read_u32_le(image, opt + 56)? as usize;
+    let effective_len = image.len().min(size_of_image);
+    let sec_off = opt.checked_add(opt_size)?;
+    if sec_off.checked_add(num_secs.checked_mul(40)?)? > effective_len {
+        return None;
+    }
+    let mut secs = Vec::with_capacity(num_secs);
+    for i in 0..num_secs {
+        let o = sec_off + i * 40;
+        let vsize = read_u32_le(image, o + 8)? as usize;
+        let va = read_u32_le(image, o + 12)? as usize;
+        let rsize = read_u32_le(image, o + 16)? as usize;
+        let chars = read_u32_le(image, o + 36)?;
+        let span = vsize.max(rsize);
+        if va < effective_len && span > 0 {
+            secs.push(Pe32Sec {
+                va,
+                size: span.min(effective_len - va),
+                chars,
+            });
+        }
+    }
+    Some((effective_len, secs))
+}
+
+#[inline]
+fn is_exec_rva(secs: &[Pe32Sec], rva: usize) -> bool {
+    secs.iter()
+        .any(|s| (s.chars & IMAGE_SCN_MEM_EXECUTE) != 0 && rva >= s.va && rva - s.va < s.size)
+}
+
+#[inline]
+fn read_exec_vtable_slot_rva(
+    image: &[u8],
+    effective_len: usize,
+    secs: &[Pe32Sec],
+    runtime_base: u32,
+    vtbl_rva: usize,
+    slot: usize,
+) -> Option<usize> {
+    let off = vtbl_rva.checked_add(slot.checked_mul(4)?)?;
+    if off.checked_add(4)? > effective_len {
+        return None;
+    }
+    let va = read_u32_le(image, off)?;
+    let rva = va.wrapping_sub(runtime_base) as usize;
+    if rva < effective_len && is_exec_rva(secs, rva) {
+        Some(rva)
+    } else {
+        None
+    }
+}
+
+fn find_bytes_in_slice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Pure MSVC 32-bit x86 RTTI vtable resolver operating on a mapped PE32 image slice relocated to
+/// `runtime_base`. Locates the primary (`offset == 0`) vtable RVA for `mangled_rtti_name`
+/// (e.g. `b".?AVDirect3D9Ex_LSS@@"`), validating that slot 0 resides in an executable section.
+pub fn parse_pe32_rtti_vtable_rva(
+    image: &[u8],
+    runtime_base: u32,
+    mangled_rtti_name: &[u8],
+) -> Option<usize> {
+    if mangled_rtti_name.is_empty() {
+        return None;
+    }
+    let (effective_len, secs) = parse_pe32_mapped_sections(image)?;
+
+    // Build NUL-terminated search needle so prefix-similar mangled names cannot false-match.
+    let mut needle = Vec::with_capacity(mangled_rtti_name.len() + 1);
+    needle.extend_from_slice(mangled_rtti_name);
+    needle.push(0);
+
+    // MSVC TypeDescriptor (`{ pVFTable: u32, spare: u32, name: [u8] }`) normally sits in `.data`
+    // (readable+writable), so search writable data sections first, then read-only data sections.
+    let mut td_rva: Option<usize> = None;
+    for want_write in [true, false] {
+        for s in &secs {
+            if (s.chars & IMAGE_SCN_MEM_EXECUTE) != 0 || (s.chars & IMAGE_SCN_MEM_READ) == 0 {
+                continue;
+            }
+            let is_write = (s.chars & IMAGE_SCN_MEM_WRITE) != 0;
+            if is_write != want_write {
+                continue;
+            }
+            if let Some(rel) = find_bytes_in_slice(&image[s.va..s.va + s.size], &needle) {
+                let name_rva = s.va + rel;
+                if name_rva >= s.va + 8 {
+                    td_rva = Some(name_rva - 8);
+                    break;
+                }
+            }
+        }
+        if td_rva.is_some() {
+            break;
+        }
+    }
+    let td_va = runtime_base.wrapping_add(td_rva? as u32);
+    let td_bytes = td_va.to_le_bytes();
+
+    // Scan read-only data sections for RTTICompleteObjectLocator (`sig=0, offset=0, cd_offset=0,
+    // pTypeDescriptor=td_va, pClassDescriptor in image`), then find its `vtbl[-1]` pointer.
+    for s in &secs {
+        if (s.chars & IMAGE_SCN_MEM_EXECUTE) != 0
+            || (s.chars & IMAGE_SCN_MEM_READ) == 0
+            || (s.chars & IMAGE_SCN_MEM_WRITE) != 0
+            || s.size < 20
+        {
+            continue;
+        }
+        let end = s.va + s.size;
+        let mut off = (s.va + 12 + 3) & !3;
+        while off + 8 <= end {
+            if image[off..off + 4] == td_bytes {
+                let col_rva = off - 12;
+                if col_rva >= s.va {
+                    let sig = read_u32_le(image, col_rva)?;
+                    let offset = read_u32_le(image, col_rva + 4)?;
+                    let cd_offset = read_u32_le(image, col_rva + 8)?;
+                    let p_chd = read_u32_le(image, col_rva + 16)?;
+                    if sig == 0
+                        && offset == 0
+                        && cd_offset == 0
+                        && (p_chd.wrapping_sub(runtime_base) as usize) < effective_len
+                    {
+                        let col_va = runtime_base.wrapping_add(col_rva as u32);
+                        let col_bytes = col_va.to_le_bytes();
+                        for rs in &secs {
+                            if (rs.chars & IMAGE_SCN_MEM_EXECUTE) != 0
+                                || (rs.chars & IMAGE_SCN_MEM_READ) == 0
+                                || (rs.chars & IMAGE_SCN_MEM_WRITE) != 0
+                                || rs.size < 16
+                            {
+                                continue;
+                            }
+                            let rend = rs.va + rs.size;
+                            let mut roff = (rs.va + 3) & !3;
+                            while roff + 16 <= rend {
+                                if image[roff..roff + 4] == col_bytes {
+                                    let vtbl_rva = roff + 4;
+                                    if read_exec_vtable_slot_rva(
+                                        image,
+                                        effective_len,
+                                        &secs,
+                                        runtime_base,
+                                        vtbl_rva,
+                                        0,
+                                    )
+                                    .is_some()
+                                    {
+                                        return Some(vtbl_rva);
+                                    }
+                                }
+                                roff += 4;
+                            }
+                        }
+                    }
+                }
+            }
+            off += 4;
+        }
+    }
+    None
+}
+
+/// Discovers `Direct3D9Ex_LSS`, `Direct3DDevice9Ex_LSS<false/true>`, and `Direct3DSwapChain9_LSS`
+/// hookable vtable method RVAs in any MSVC x86 RTX Remix Bridge `d3d9.dll` (v1, v2.0.0, forks).
+pub fn parse_remix_bridge_vtable_targets(
+    image: &[u8],
+    runtime_base: u32,
+) -> RemixBridgeVtableTargets {
+    let mut out = RemixBridgeVtableTargets::default();
+    let Some((effective_len, secs)) = parse_pe32_mapped_sections(image) else {
+        return out;
+    };
+    if let Some(d3d_vtbl) =
+        parse_pe32_rtti_vtable_rva(image, runtime_base, b".?AVDirect3D9Ex_LSS@@")
+    {
+        out.create_device =
+            read_exec_vtable_slot_rva(image, effective_len, &secs, runtime_base, d3d_vtbl, 16);
+        out.create_device_ex =
+            read_exec_vtable_slot_rva(image, effective_len, &secs, runtime_base, d3d_vtbl, 20);
+    }
+    let dev_classes: [&[u8]; 2] = [
+        b".?AV?$Direct3DDevice9Ex_LSS@$0A@@@",
+        b".?AV?$Direct3DDevice9Ex_LSS@$00@@",
+    ];
+    for (idx, cls) in dev_classes.iter().enumerate() {
+        if let Some(dev_vtbl) = parse_pe32_rtti_vtable_rva(image, runtime_base, cls) {
+            out.present[idx] =
+                read_exec_vtable_slot_rva(image, effective_len, &secs, runtime_base, dev_vtbl, 17);
+            out.present_ex[idx] =
+                read_exec_vtable_slot_rva(image, effective_len, &secs, runtime_base, dev_vtbl, 121);
+            out.begin_scene[idx] =
+                read_exec_vtable_slot_rva(image, effective_len, &secs, runtime_base, dev_vtbl, 41);
+        }
+    }
+    if let Some(sc_vtbl) =
+        parse_pe32_rtti_vtable_rva(image, runtime_base, b".?AVDirect3DSwapChain9_LSS@@")
+    {
+        out.swapchain_present =
+            read_exec_vtable_slot_rva(image, effective_len, &secs, runtime_base, sc_vtbl, 3);
+    }
+    out
+}
+
+/// SEH-guarded in-memory RTTI vtable discovery for the loaded Remix Bridge `d3d9.dll`.
+pub unsafe fn resolve_remix_bridge_vtable_targets(module: HMODULE) -> RemixBridgeVtableTargets {
+    let base = module as usize;
+    match seh_try(|| {
+        let Some(img) = mapped_pe32_image_slice(base as HMODULE) else {
+            return RemixBridgeVtableTargets::default();
+        };
+        parse_remix_bridge_vtable_targets(img, base as u32)
+    }) {
+        Ok(targets) => targets,
+        Err(()) => RemixBridgeVtableTargets::default(),
+    }
+}
+
+/// SEH-guarded helper formatting the first `len` (up to 16) code bytes at `addr` as uppercase hex
+/// so watchdog diagnostics can immediately reveal if an overlay overwrote a hook prologue.
+pub unsafe fn read_code_prefix_hex(addr: *const c_void, len: usize) -> String {
+    if addr.is_null() || len == 0 {
+        return String::from("<null>");
+    }
+    let n = len.min(16);
+    let p = addr as usize;
+    match seh_try(|| {
+        let mut out = [0u8; 16];
+        let src = std::slice::from_raw_parts(p as *const u8, n);
+        out[..n].copy_from_slice(src);
+        out
+    }) {
+        Ok(bytes) => {
+            let mut s = String::with_capacity(n * 2);
+            for &b in &bytes[..n] {
+                let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{:02X}", b));
+            }
+            s
+        }
+        Err(()) => String::from("<unreadable>"),
+    }
+}

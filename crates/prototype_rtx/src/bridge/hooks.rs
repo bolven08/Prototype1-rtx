@@ -1,8 +1,11 @@
 use crate::bridge::api_atmosphere::{
-    observe_world_fog_once, reset_api_atmosphere, update_api_atmosphere,
+    force_atmosphere_resync, observe_world_fog_once, reset_api_atmosphere, update_api_atmosphere,
 };
-use crate::bridge::api_camera::{reset_api_camera, update_api_camera};
+use crate::bridge::api_camera::{request_nrc_history_reset, reset_api_camera, update_api_camera};
 use crate::bridge::api_lights::{reset_api_lights, update_api_lights};
+use crate::bridge::sun_bridge::{
+    force_sun_resync, is_vanilla_passthrough_active, poll_runtime_remix_state,
+};
 use crate::bridge::particle_probe::initialize_particle_probe;
 use crate::bridge::particle_query_replay::{
     initialize_particle_query_replay, is_particle_query_replay, shutdown_particle_query_replay,
@@ -19,9 +22,9 @@ use crate::bridge::submission_diagnostics::{
 use crate::bridge::texture_bridge::{
     can_skip_native_shadow_draw, configure_depth_batching, end_depth_batch,
     initialize_texture_bridge, is_current_depth_disabled_world_effect, match_native_shadow_draw,
-    read_current_shader_matrices, reset_texture_bridge, texture_bridge_capture_active,
-    texture_bridge_frame, warmup_texture_bridge_effects, DepthColorDraw, DepthDecision,
-    DrawCallInfo, MaterialDrawScope, ShaderMatrices,
+    read_current_shader_matrices, reset_texture_bridge, sync_texture_bridge_frame,
+    texture_bridge_capture_active, texture_bridge_frame, warmup_texture_bridge_effects,
+    DepthColorDraw, DepthDecision, DrawCallInfo, MaterialDrawScope, ShaderMatrices,
 };
 use crate::bridge::vertex_range_guard::{
     initialize_vertex_range_guard, invalidate_vertex_range_shadow_state, reset_vertex_range_guard,
@@ -150,6 +153,7 @@ static UP_WORLD_DRAWS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_CACHE_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
 static WORLD_DRAWS_THIS_FRAME: AtomicU64 = AtomicU64::new(0);
 static NON_WORLD_FRAME_STREAK: AtomicU32 = AtomicU32::new(0);
+static WAS_VANILLA_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 
 // V59: Zero-bridge-call shadow tracking for RT0 & DepthStencilSurface (eliminates ~5,500-6,000
 // `Device9Ex_GetRenderTarget` IPC calls/frame in `is_world_draw` and `match_native_shadow_draw`).
@@ -1135,6 +1139,9 @@ unsafe extern "system" fn hooked_draw_indexed_primitive(
     if dev != active_device() {
         return orig(dev, prim_type, base, min, vertices, start, count);
     }
+    if is_vanilla_passthrough_active() {
+        return orig(dev, prim_type, base, min, vertices, start, count);
+    }
     let _order = submission_order().lock();
     if DRAW_DEPTH.with(|c| c.get() != 0) || is_particle_query_replay() {
         end_depth_batch();
@@ -1375,7 +1382,11 @@ unsafe extern "system" fn hooked_draw_primitive(
     if dev == active_device() {
         end_depth_batch();
     }
-    if dev != active_device() || DRAW_DEPTH.with(|c| c.get() != 0) || is_particle_query_replay() {
+    if dev != active_device()
+        || is_vanilla_passthrough_active()
+        || DRAW_DEPTH.with(|c| c.get() != 0)
+        || is_particle_query_replay()
+    {
         return orig(dev, prim_type, start, count);
     }
     let _depth = DrawDepthScope::enter();
@@ -1502,7 +1513,8 @@ unsafe extern "system" fn hooked_draw_primitive_up(
     if dev == active_device() {
         end_depth_batch();
     }
-    if dev != active_device() || DRAW_DEPTH.with(|c| c.get() != 0) {
+    if dev != active_device() || is_vanilla_passthrough_active() || DRAW_DEPTH.with(|c| c.get() != 0)
+    {
         return orig(dev, prim_type, count, vertices, stride);
     }
     let _depth = DrawDepthScope::enter();
@@ -1584,7 +1596,8 @@ unsafe extern "system" fn hooked_draw_indexed_primitive_up(
     if dev == active_device() {
         end_depth_batch();
     }
-    if dev != active_device() || DRAW_DEPTH.with(|c| c.get() != 0) {
+    if dev != active_device() || is_vanilla_passthrough_active() || DRAW_DEPTH.with(|c| c.get() != 0)
+    {
         return orig(
             dev,
             prim_type,
@@ -1748,8 +1761,54 @@ pub fn on_frame_begin(dev: *mut IDirect3DDevice9) {
         st.frame_count
     };
     FRAME_COUNT.store(frame_count, Ordering::Relaxed);
+    crate::bridge::vram_guard::set_current_vram_frame(frame_count);
     invalidate_vertex_range_shadow_state();
     submission_diagnostics_frame(frame_count);
+
+    // Refresh live Remix Plus runtime state (`skyMode` + `enableRaytracing`) right at frame start
+    // so both Numos <-> Original sky switches and RT ON <-> OFF (vanilla passthrough) apply with
+    // zero extra frame of latency.
+    let (_live_sky_mode, vanilla_now) = poll_runtime_remix_state();
+    let was_vanilla = WAS_VANILLA_PASSTHROUGH.swap(vanilla_now, Ordering::AcqRel);
+    if vanilla_now {
+        if !was_vanilla {
+            end_depth_batch();
+            set_world_camera_active(false);
+            reset_api_lights();
+            crate::street_lamps::reset_street_lamps();
+            reset_api_atmosphere();
+            crate::engine::visibility::invalidate_smart360_history();
+            log_msg!(
+                "[PROTO-RTX] Ray tracing disabled (rtx.enableRaytracing=False or manual override) — clean vanilla D3D9 passthrough active\n"
+            );
+        }
+        WORLD_DRAWS_THIS_FRAME.store(0, Ordering::Relaxed);
+        invalidate_main_renderer_camera();
+        // Keep deferred retirement & buffer keepalive pumping so prior RT pins release cleanly,
+        // without evicting warm facade/paint/atlas caches during high-FPS vanilla rendering.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            vertex_range_guard_frame();
+            unsafe { crate::bridge::vram_guard::vram_guard_vanilla_frame(frame_count) };
+        }));
+        return;
+    } else if was_vanilla {
+        sync_texture_bridge_frame(frame_count);
+        crate::bridge::vram_guard::touch_plugin_caches_for_resume(frame_count);
+        reset_render_performance();
+        invalidate_shadow_render_targets();
+        invalidate_vertex_range_shadow_state();
+        crate::bridge::vertex_range_guard::bump_fast_pass_generation();
+        crate::engine::visibility::invalidate_smart360_history();
+        crate::bridge::vram_guard::trigger_transition_cooldown(
+            crate::policy::static_ffp_policy::STATIC_FFP_COOLDOWN_FRAMES,
+        );
+        force_sun_resync();
+        force_atmosphere_resync();
+        request_nrc_history_reset();
+        log_msg!(
+            "[PROTO-RTX] Ray tracing enabled — resuming RTX compatibility bridge\n"
+        );
+    }
     let world_draws_last_frame = WORLD_DRAWS_THIS_FRAME.swap(0, Ordering::Relaxed);
     let in_world = camera_ready() && world_draws_last_frame >= 4;
     if in_world {

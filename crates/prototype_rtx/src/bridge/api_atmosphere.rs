@@ -190,6 +190,13 @@ pub fn update_api_atmosphere(in_world: bool) {
     record_atmosphere_updates(applied);
 }
 
+/// Clears cached atmosphere dirty state so the next `update_api_atmosphere` immediately
+/// re-pushes transmittance / color grade (e.g., right after Numos -> Original sky switch).
+pub fn force_atmosphere_resync() {
+    LAST_FOG_FRAME.store(u32::MAX, Ordering::Relaxed);
+    STATE.write().policy.reset();
+}
+
 pub fn reset_api_atmosphere() {
     LAST_FOG_FRAME.store(u32::MAX, Ordering::Relaxed);
     let reset_grade = {

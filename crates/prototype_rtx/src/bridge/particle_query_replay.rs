@@ -1,18 +1,21 @@
 use crate::bridge::particle_probe::{
-    can_observe_particle_buffer_writes, set_particle_buffer_write_observer,
+    can_observe_particle_buffer_writes, clear_replay_particle_vb_mirrors, read_replay_particle_vb,
+    set_ignored_internal_particle_vb, set_particle_buffer_write_observer, watch_replay_particle_vb,
+    REPLAY_MIRROR_MAX_BYTES,
 };
 use crate::bridge::submission_diagnostics::{
     has_game_query_for_particle_replay, set_submission_query_end_callback,
 };
 use crate::ffi::d3d9::{
     com_release, com_vtable, dev_create_index_buffer, dev_create_state_block,
-    dev_draw_indexed_primitive, dev_draw_primitive, dev_get_depth_stencil_surface,
-    dev_get_indices, dev_get_render_state, dev_get_render_target, dev_get_scissor_rect,
-    dev_get_stream_source, dev_get_stream_source_freq, dev_get_vertex_declaration,
-    dev_get_viewport, dev_set_render_state, dev_set_scissor_rect, dev_set_viewport, failed,
-    ib_get_desc, state_block_apply, succeeded, vb_get_desc, vdecl_get_declaration,
-    D3DFMT_INDEX16, D3DFMT_INDEX32, D3DINDEXBUFFER_DESC, D3DLOCK_DISCARD, D3DLOCK_READONLY,
-    D3DPOOL_MANAGED, D3DPRIMITIVETYPE, D3DRS_SCISSORTESTENABLE, D3DSBT_ALL, D3DUSAGE_WRITEONLY,
+    dev_create_vertex_buffer, dev_draw_indexed_primitive, dev_draw_primitive,
+    dev_get_depth_stencil_surface, dev_get_indices, dev_get_render_state, dev_get_render_target,
+    dev_get_scissor_rect, dev_get_stream_source, dev_get_stream_source_freq,
+    dev_get_vertex_declaration, dev_get_viewport, dev_set_render_state, dev_set_scissor_rect,
+    dev_set_stream_source, dev_set_viewport, failed, ib_get_desc, state_block_apply, succeeded,
+    vb_get_desc, vb_lock, vb_unlock, vdecl_get_declaration, D3DFMT_INDEX16, D3DFMT_INDEX32,
+    D3DINDEXBUFFER_DESC, D3DLOCK_DISCARD, D3DLOCK_READONLY, D3DPOOL_DEFAULT, D3DPOOL_MANAGED,
+    D3DPRIMITIVETYPE, D3DRS_SCISSORTESTENABLE, D3DSBT_ALL, D3DUSAGE_DYNAMIC, D3DUSAGE_WRITEONLY,
     D3DVERTEXBUFFER_DESC, D3DVERTEXELEMENT9, D3DVIEWPORT9, DWORD, HRESULT, IDirect3DDevice9,
     IDirect3DIndexBuffer9, IDirect3DStateBlock9, IDirect3DSurface9, IDirect3DVertexBuffer9,
     IDirect3DVertexDeclaration9, INT, MAXD3DDECLLENGTH, UINT,
@@ -33,6 +36,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 pub struct ParticleQueryReplayStats {
     pub queued: u64,
     pub replayed: u64,
+    pub snapshot_replayed: u64,
     pub invalidated: u64,
     pub discarded: u64,
     pub failed: u64,
@@ -73,6 +77,10 @@ struct Entry {
     vb_id: AtomicUsize,
     ib_id: AtomicUsize,
     valid: AtomicBool,
+    has_vb_snapshot: AtomicBool,
+    vb_dirty: AtomicBool,
+    vb_snapshot: Vec<u8>,
+    vb_stride: UINT,
     vertex_range: TrackedRange,
     index_range: TrackedRange,
     viewport: D3DVIEWPORT9,
@@ -96,6 +104,10 @@ impl Entry {
             vb_id: AtomicUsize::new(0),
             ib_id: AtomicUsize::new(0),
             valid: AtomicBool::new(false),
+            has_vb_snapshot: AtomicBool::new(false),
+            vb_dirty: AtomicBool::new(false),
+            vb_snapshot: Vec::new(),
+            vb_stride: 0,
             vertex_range: TrackedRange::new(),
             index_range: TrackedRange::new(),
             viewport: D3DVIEWPORT9 {
@@ -120,6 +132,11 @@ impl Entry {
         self.vb_id.store(0, Ordering::Release);
         self.ib_id.store(0, Ordering::Release);
         self.valid.store(false, Ordering::Release);
+        self.has_vb_snapshot.store(false, Ordering::Release);
+        self.vb_dirty.store(false, Ordering::Release);
+        // Preserve allocated Vec capacity across frames to eliminate steady-state heap churn.
+        self.vb_snapshot.clear();
+        self.vb_stride = 0;
         if !self.state.is_null() {
             com_release(self.state);
             self.state = std::ptr::null_mut();
@@ -143,18 +160,26 @@ impl Entry {
     }
 }
 
-const MAX_ENTRIES: usize = 32;
+const MAX_ENTRIES: usize = 128;
+const MAX_FRAME_QUEUED: u32 = 256;
+const MAX_SINGLE_SNAPSHOT_BYTES: usize = 256 * 1024;
+const MIN_SCRATCH_VB_BYTES: u32 = 256 * 1024;
+const MAX_SCRATCH_VB_BYTES: u32 = 4 * 1024 * 1024;
 static mut ENTRIES: [Entry; MAX_ENTRIES] = [const { Entry::new() }; MAX_ENTRIES];
 static mut COUNT: usize = 0;
 static mut FRAME_QUEUED: u32 = 0;
 static mut FRAMES: u32 = 0;
 static mut OWNER_THREAD: u32 = 0;
 static mut WATCHED: *mut IDirect3DDevice9 = std::ptr::null_mut();
+static mut SCRATCH_VB: *mut IDirect3DVertexBuffer9 = std::ptr::null_mut();
+static mut SCRATCH_VB_SIZE: u32 = 0;
+static mut OVERSIZED_VB_LOGGED: bool = false;
 static mut ENABLED: bool = true;
 static mut READY: bool = false;
 static mut STATS: ParticleQueryReplayStats = ParticleQueryReplayStats {
     queued: 0,
     replayed: 0,
+    snapshot_replayed: 0,
     invalidated: 0,
     discarded: 0,
     failed: 0,
@@ -204,10 +229,25 @@ fn invalidate(buffer: usize, offset: UINT, size: UINT, flags: DWORD) {
             if !vertex && !index {
                 continue;
             }
-            if (vertex && particle_write_touches((*e).vertex_range.get(), offset, size, flags))
-                || (index && particle_write_touches((*e).index_range.get(), offset, size, flags))
-            {
+            let vertex_touched =
+                vertex && particle_write_touches((*e).vertex_range.get(), offset, size, flags);
+            let index_touched =
+                index && particle_write_touches((*e).index_range.get(), offset, size, flags);
+            if index_touched {
                 if (*e).valid.swap(false, Ordering::AcqRel) && (flags & D3DLOCK_DISCARD) != 0 {
+                    DISCARD_WRITES.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if vertex_touched {
+                let was_dirty = (*e).vb_dirty.swap(true, Ordering::AcqRel);
+                if (*e).has_vb_snapshot.load(Ordering::Acquire) {
+                    // Preserve `valid = true`: flush() will replay the captured pre-overwrite
+                    // vertex slice from the dedicated dynamic scratch VB instead of dropping the
+                    // particle burst on mid-query `D3DLOCK_DISCARD`.
+                    if !was_dirty && (flags & D3DLOCK_DISCARD) != 0 {
+                        DISCARD_WRITES.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if (*e).valid.swap(false, Ordering::AcqRel) && (flags & D3DLOCK_DISCARD) != 0
+                {
                     DISCARD_WRITES.fetch_add(1, Ordering::Relaxed);
                 }
             } else {
@@ -241,10 +281,56 @@ unsafe extern "system" fn on_index_lock(
     hr
 }
 
+unsafe fn release_scratch_vb() {
+    set_ignored_internal_particle_vb(std::ptr::null_mut());
+    if !SCRATCH_VB.is_null() {
+        com_release(SCRATCH_VB);
+        SCRATCH_VB = std::ptr::null_mut();
+    }
+    SCRATCH_VB_SIZE = 0;
+}
+
+unsafe fn ensure_scratch_vb(device: *mut IDirect3DDevice9, needed: u32) -> bool {
+    if needed == 0 || needed > MAX_SCRATCH_VB_BYTES {
+        return false;
+    }
+    if !SCRATCH_VB.is_null() && SCRATCH_VB_SIZE >= needed {
+        return true;
+    }
+    let rounded = ((needed.max(MIN_SCRATCH_VB_BYTES) + 0xffff) & !0xffff).min(MAX_SCRATCH_VB_BYTES);
+    release_scratch_vb();
+    let mut vb: *mut IDirect3DVertexBuffer9 = std::ptr::null_mut();
+    let hr = dev_create_vertex_buffer(
+        device,
+        rounded,
+        D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+        0,
+        D3DPOOL_DEFAULT,
+        &mut vb,
+        std::ptr::null_mut(),
+    );
+    if failed(hr) || vb.is_null() {
+        return false;
+    }
+    SCRATCH_VB = vb;
+    SCRATCH_VB_SIZE = rounded;
+    set_ignored_internal_particle_vb(vb);
+    true
+}
+
 unsafe fn clear_entries() {
+    let entries_ptr = (&raw mut ENTRIES) as *mut Entry;
+    for i in 0..COUNT.min(MAX_ENTRIES) {
+        (*entries_ptr.add(i)).clear();
+    }
+    COUNT = 0;
+}
+
+unsafe fn drop_entry_snapshot_buffers() {
     let entries_ptr = (&raw mut ENTRIES) as *mut Entry;
     for i in 0..MAX_ENTRIES {
         (*entries_ptr.add(i)).clear();
+        (*entries_ptr.add(i)).vb_snapshot = Vec::new();
     }
     COUNT = 0;
 }
@@ -297,6 +383,56 @@ fn flush(device: *mut IDirect3DDevice9) {
             bottom: 0,
         };
         let entries_ptr = (&raw const ENTRIES) as *const Entry;
+        // Pack all dirty entries that have valid CPU vertex snapshots into one `D3DLOCK_DISCARD`
+        // upload on `SCRATCH_VB` (16-byte aligned non-overlapping slices) before issuing draws.
+        let mut snap_offsets = [u32::MAX; MAX_ENTRIES];
+        let mut total_snap_bytes = 0u32;
+        for i in 0..COUNT {
+            let e = &*entries_ptr.add(i);
+            if !e.valid.load(Ordering::Acquire) || e.target != target || e.depth != depth {
+                continue;
+            }
+            if e.vb_dirty.load(Ordering::Acquire)
+                && e.has_vb_snapshot.load(Ordering::Acquire)
+                && !e.vb_snapshot.is_empty()
+            {
+                let len = e.vb_snapshot.len() as u32;
+                let aligned_off = (total_snap_bytes + 15) & !15;
+                if let Some(end) = aligned_off.checked_add(len) {
+                    if end <= MAX_SCRATCH_VB_BYTES {
+                        snap_offsets[i] = aligned_off;
+                        total_snap_bytes = end;
+                    }
+                }
+            }
+        }
+        let mut scratch_ready = false;
+        if total_snap_bytes > 0 && ensure_scratch_vb(device, total_snap_bytes) {
+            let mut dst: *mut c_void = std::ptr::null_mut();
+            if succeeded(vb_lock(
+                SCRATCH_VB,
+                0,
+                total_snap_bytes,
+                &mut dst,
+                D3DLOCK_DISCARD,
+            )) && !dst.is_null()
+            {
+                let base_ptr = dst as *mut u8;
+                for i in 0..COUNT {
+                    let off = snap_offsets[i];
+                    if off != u32::MAX {
+                        let e = &*entries_ptr.add(i);
+                        std::ptr::copy_nonoverlapping(
+                            e.vb_snapshot.as_ptr(),
+                            base_ptr.add(off as usize),
+                            e.vb_snapshot.len(),
+                        );
+                    }
+                }
+                scratch_ready = succeeded(vb_unlock(SCRATCH_VB));
+            }
+        }
+
         for i in 0..COUNT {
             let e = &*entries_ptr.add(i);
             if !e.valid.load(Ordering::Acquire) {
@@ -307,6 +443,13 @@ fn flush(device: *mut IDirect3DDevice9) {
                 STATS.discarded += 1;
                 continue;
             }
+            let dirty = e.vb_dirty.load(Ordering::Acquire);
+            let snap_off = snap_offsets[i];
+            let use_snapshot = dirty && scratch_ready && snap_off != u32::MAX;
+            if dirty && !use_snapshot {
+                STATS.invalidated += 1;
+                continue;
+            }
             if failed(state_block_apply(e.state))
                 || failed(dev_set_viewport(device, &e.viewport))
                 || failed(dev_set_scissor_rect(device, &empty))
@@ -315,6 +458,20 @@ fn flush(device: *mut IDirect3DDevice9) {
                 STATS.failed += 1;
                 break;
             }
+            if use_snapshot
+                && failed(dev_set_stream_source(
+                    device,
+                    0,
+                    SCRATCH_VB,
+                    snap_off,
+                    e.vb_stride,
+                ))
+            {
+                STATS.failed += 1;
+                continue;
+            }
+            let draw_base = if use_snapshot { 0 } else { e.base };
+            let draw_start = if use_snapshot && !e.indexed { 0 } else { e.start };
             let use_vr_guard =
                 crate::bridge::vertex_range_guard::is_vertex_range_guard_initialized();
             if use_vr_guard {
@@ -331,10 +488,10 @@ fn flush(device: *mut IDirect3DDevice9) {
                             0,
                             0,
                             e.prim_type,
-                            e.base,
+                            draw_base,
                             e.minimum,
                             e.vertices,
-                            e.start,
+                            draw_start,
                             e.primitives,
                         );
                     if plan.skip {
@@ -357,10 +514,10 @@ fn flush(device: *mut IDirect3DDevice9) {
                     dev_draw_indexed_primitive(
                         device,
                         e.prim_type,
-                        e.base,
+                        draw_base,
                         e.minimum,
                         e.vertices,
-                        e.start,
+                        draw_start,
                         e.primitives,
                     )
                 }
@@ -372,7 +529,7 @@ fn flush(device: *mut IDirect3DDevice9) {
                         0,
                         0,
                         e.prim_type,
-                        e.start,
+                        draw_start,
                         e.primitives,
                     );
                 if safe_prims == 0 {
@@ -380,14 +537,17 @@ fn flush(device: *mut IDirect3DDevice9) {
                     STATS.invalidated += 1;
                     continue;
                 }
-                let draw_hr = dev_draw_primitive(device, e.prim_type, e.start, safe_prims);
+                let draw_hr = dev_draw_primitive(device, e.prim_type, draw_start, safe_prims);
                 drop(vr_guard);
                 draw_hr
             } else {
-                dev_draw_primitive(device, e.prim_type, e.start, e.primitives)
+                dev_draw_primitive(device, e.prim_type, draw_start, e.primitives)
             };
             if succeeded(hr) {
                 STATS.replayed += 1;
+                if use_snapshot {
+                    STATS.snapshot_replayed += 1;
+                }
             } else {
                 STATS.failed += 1;
             }
@@ -478,20 +638,25 @@ pub unsafe fn shutdown_particle_query_replay() {
 }
 
 pub unsafe fn reset_particle_query_replay() {
-    clear_entries();
+    drop_entry_snapshot_buffers();
+    release_scratch_vb();
+    clear_replay_particle_vb_mirrors();
+    OVERSIZED_VB_LOGGED = false;
     FRAME_QUEUED = 0;
 }
 
 pub unsafe fn particle_query_replay_frame() {
     STATS.discarded += COUNT as u64;
-    reset_particle_query_replay();
+    clear_entries();
+    FRAME_QUEUED = 0;
     FRAMES += 1;
     if FRAMES % 300 == 0 {
         let stats = STATS;
         log_msg!(
-            "[V33-QUERY] queued={} replayed={} invalidated={} discarded={} failed={} unrelatedWrites={} discardWrites={}\n",
+            "[V33-QUERY] queued={} replayed={} snapReplayed={} invalidated={} discarded={} failed={} unrelatedWrites={} discardWrites={}\n",
             stats.queued,
             stats.replayed,
+            stats.snapshot_replayed,
             stats.invalidated,
             stats.discarded,
             stats.failed,
@@ -554,7 +719,7 @@ pub unsafe fn queue_particle_query_replay(
     if OWNER_THREAD == 0 {
         OWNER_THREAD = tid;
     }
-    if OWNER_THREAD != tid || COUNT == MAX_ENTRIES || FRAME_QUEUED >= 128 {
+    if OWNER_THREAD != tid || COUNT == MAX_ENTRIES || FRAME_QUEUED >= MAX_FRAME_QUEUED {
         STATS.discarded += 1;
         return false;
     }
@@ -654,8 +819,35 @@ pub unsafe fn queue_particle_query_replay(
         return false;
     }
 
+    // Snapshot pre-discard dynamic particle vertices from our CPU lock/unlock mirror so mid-query
+    // `D3DLOCK_DISCARD` ring-buffer wraps cannot drop queued fire/smoke draws before `D3DISSUE_END`.
+    let mut snapped = false;
+    if (vb_desc.usage & D3DUSAGE_DYNAMIC) != 0 {
+        let vb_bytes = vb_desc.size as usize;
+        if vb_bytes <= REPLAY_MIRROR_MAX_BYTES {
+            let can_rebase = !indexed || minimum == 0;
+            let snap_begin = vertex_range.begin as usize;
+            let snap_len = vertex_range.end.saturating_sub(vertex_range.begin) as usize;
+            if can_rebase && snap_len > 0 && snap_len <= MAX_SINGLE_SNAPSHOT_BYTES {
+                snapped = read_replay_particle_vb(e.vb, snap_begin, snap_len, &mut e.vb_snapshot);
+            }
+            // Register VB for mirroring (zero COM refcount; subsequent frames hit `snapped = true`).
+            watch_replay_particle_vb(e.vb, vb_bytes);
+        } else if !OVERSIZED_VB_LOGGED {
+            OVERSIZED_VB_LOGGED = true;
+            log_msg!(
+                "[V33-QUERY] Dynamic particle VB size={} exceeds mirror limit={} (snapshot skipped)\n",
+                vb_bytes,
+                REPLAY_MIRROR_MAX_BYTES
+            );
+        }
+    }
+
+    e.vb_stride = stride;
     e.vertex_range.set(vertex_range);
     e.index_range.set(index_range);
+    e.vb_dirty.store(false, Ordering::Release);
+    e.has_vb_snapshot.store(snapped, Ordering::Release);
     e.valid.store(true, Ordering::Release);
     e.vb_id.store(e.vb as usize, Ordering::Release);
     e.ib_id.store(e.ib as usize, Ordering::Release);

@@ -1595,7 +1595,13 @@ pub unsafe fn trim_stale_vertex_range_buffers(current_frame: u32, max_idle_frame
     let stale_ibs: Vec<SanitizedIbKey> = st
         .sanitized_ibs
         .iter()
-        .filter(|(_, e)| current_frame.wrapping_sub(e.last_used_frame) >= max_idle_frames)
+        .filter(|(_, e)| {
+            crate::bridge::vram_guard::is_frame_age_stale(
+                current_frame,
+                e.last_used_frame,
+                max_idle_frames,
+            )
+        })
         .map(|(k, _)| *k)
         .collect();
     for k in stale_ibs {
@@ -1608,7 +1614,13 @@ pub unsafe fn trim_stale_vertex_range_buffers(current_frame: u32, max_idle_frame
     let stale_vbs: Vec<(usize, u32, u32)> = st
         .padded_vbs
         .iter()
-        .filter(|(_, e)| current_frame.wrapping_sub(e.last_used_frame) >= max_idle_frames)
+        .filter(|(_, e)| {
+            crate::bridge::vram_guard::is_frame_age_stale(
+                current_frame,
+                e.last_used_frame,
+                max_idle_frames,
+            )
+        })
         .map(|(k, _)| *k)
         .collect();
     for k in stale_vbs {

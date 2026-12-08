@@ -15,7 +15,7 @@
 // - Full `invalidate_overlay_device_objects()` releases the StateBlock and font texture on `Reset`.
 
 use crate::bridge::api_lights::{last_filtered_road_fill_count, request_engine_lights_dump};
-use crate::bridge::facade_glow::facade_glow_telemetry_snapshot;
+use crate::bridge::facade_glow::{facade_glow_telemetry_snapshot, FACADE_CACHE_SIZE};
 use crate::bridge::hooks::{
     enter_internal_draw, invalidate_shadow_render_targets, main_target_dimensions,
 };
@@ -1228,16 +1228,23 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
                 SunSource::Skydome => "Skydome",
                 SunSource::EngineToD => "Engine ToD",
             };
-            let sky_strip = if sun_st.source != SunSource::None {
+            let sky_strip = if sun_st.vanilla_passthrough {
+                format!(
+                    "RT: ВЫКЛ (Vanilla Passthrough) | enableRaytracing={} | Небо: {}",
+                    sun_st.rt_enabled, sky_mode_name
+                )
+            } else if sun_st.source != SunSource::None {
                 if sun_st.numos_active {
                     format!(
-                        "Режим: {} | Синхр.: {} | Ист.: {} | elev: {:+.1}° (Numos {:+.1}°) | rot: {:.0}°",
+                        "{} | {} | elev {:+.1}° (N {:+.1}°) | rot {:.0}° | moon {} | haze {:.2} | {}",
                         sky_mode_name,
-                        sync_state_str,
                         src_name,
                         sun_st.elevation_deg,
                         sun_st.numos_elevation_deg,
-                        sun_st.rotation_deg
+                        sun_st.rotation_deg,
+                        if sun_st.numos_moon_enabled { "ON" } else { "OFF" },
+                        sun_st.numos_aerosol,
+                        sun_st.numos_weather
                     )
                 } else {
                     format!(
@@ -1256,14 +1263,16 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
                     sky_mode_name, sync_state_str, src_name
                 )
             };
-            let sky_col = if sun_st.sync_active {
+            let sky_col = if sun_st.vanilla_passthrough {
+                COL_WARN
+            } else if sun_st.sync_active {
                 COL_OK
             } else if !scfg.enabled || (sun_st.sky_mode > 0 && !scfg.sync_numos) {
                 COL_WARN
             } else {
                 COL_DIM
             };
-            ui.text(content_x + 8.0, y + 5.0, 0.86, sky_col, &sky_strip);
+            ui.text(content_x + 8.0, y + 5.0, 0.84, sky_col, &sky_strip);
             y += 29.0;
 
             sun_dirty |= ui.checkbox(
@@ -1280,6 +1289,39 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
                 "SyncNumos (синхронизация неба Numos)",
                 &mut scfg.sync_numos,
             );
+            y += 23.0;
+            sun_dirty |= ui.checkbox(
+                content_x,
+                y,
+                col_w,
+                "Numos Moon (синхр. луны ночью)",
+                &mut scfg.sync_numos_moon,
+            );
+            sun_dirty |= ui.checkbox(
+                col2_x,
+                y,
+                col_w,
+                "Numos Atmo (дымка/отскок/тени)",
+                &mut scfg.sync_numos_atmosphere,
+            );
+            y += 23.0;
+            sun_dirty |= ui.checkbox(
+                content_x,
+                y,
+                col_w,
+                "Numos Weather (rtx.weather.gameWeather)",
+                &mut scfg.sync_numos_weather,
+            );
+            let mut manual_vanilla = crate::bridge::sun_bridge::manual_vanilla_passthrough();
+            if ui.checkbox(
+                col2_x,
+                y,
+                col_w,
+                "Vanilla Passthrough (ручной обход)",
+                &mut manual_vanilla,
+            ) {
+                crate::bridge::sun_bridge::set_manual_vanilla_passthrough(manual_vanilla);
+            }
             y += 25.0;
             sun_dirty |= ui.slider_f32_step(
                 content_x,
@@ -2588,12 +2630,13 @@ fn build_overlay_ui(st: &mut OverlayState, screen_w: f32, screen_h: f32) -> bool
             );
             line(
                 &format!(
-                    "Facade: seen={} drawn={} built={} fail={} slots={}/64 reused={}",
+                    "Facade: seen={} drawn={} built={} fail={} slots={}/{} reused={}",
                     fac.seen,
                     fac.drawn,
                     fac.built,
                     fac.failed,
                     fac.active_slots,
+                    FACADE_CACHE_SIZE,
                     fac.total_reused
                 ),
                 if fac.failed == 0 { COL_TEXT } else { COL_WARN },

@@ -1,4 +1,4 @@
-use crate::bridge::sun_bridge::current_sun_pose;
+use crate::bridge::sun_bridge::{current_sun_pose, is_vanilla_passthrough_active};
 use crate::engine::identity::resolve_engine_identity;
 use crate::ffi::minhook::{MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_RemoveHook, MH_OK};
 use crate::ffi::seh::{
@@ -464,13 +464,16 @@ pub unsafe extern "C" fn proto_rust_lighting_sphere(
     radius: f32,
     caller: usize,
 ) -> u8 {
+    let orig: TestSphereFn = std::mem::transmute(ORIG_SPHERE.load(Ordering::Acquire));
+    if is_vanilla_passthrough_active() {
+        return orig(view, center, radius);
+    }
     let active_mode = MODE.load(Ordering::Relaxed);
     let mode_allows = (active_mode != 0 && active_mode != 4)
         || (active_mode == 4 && SMART360_PRESERVE_LIGHTS.load(Ordering::Relaxed));
     let prepare = mode_allows
         && (caller == LIGHT_PREP_RETURN_0.load(Ordering::Relaxed)
             || caller == LIGHT_PREP_RETURN_1.load(Ordering::Relaxed));
-    let orig: TestSphereFn = std::mem::transmute(ORIG_SPHERE.load(Ordering::Acquire));
     let visible = orig(view, center, radius) != 0;
     if !prepare {
         return visible as u8;
@@ -863,6 +866,11 @@ unsafe extern "thiscall" fn occlusion_hook(
     mask: *mut u32,
     persistent: *mut u32,
 ) {
+    if is_vanilla_passthrough_active() {
+        let orig: TestOcclusionFn = std::mem::transmute(ORIG_OCCLUSION.load(Ordering::Acquire));
+        orig(owner, volumes, mask, persistent);
+        return;
+    }
     let active_mode = MODE.load(Ordering::Relaxed);
     if active_mode == 3 {
         if let Some((_, slot)) = consume_full_occlusion(owner, mask) {
@@ -1200,6 +1208,10 @@ unsafe fn run_smart360_task(
 
 unsafe extern "C" fn visibility_hook(task: *mut c_void, context: *mut c_void) {
     let orig: TestVisibilityFn = std::mem::transmute(ORIG_VISIBILITY.load(Ordering::Acquire));
+    if is_vanilla_passthrough_active() {
+        orig(task, context);
+        return;
+    }
     let mode = MODE.load(Ordering::Relaxed);
     if mode == 3 {
         forget_full_task(task);

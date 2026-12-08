@@ -3047,12 +3047,29 @@ fn v59_lights_safe_vector_validation_and_parsing() {
 
 #[test]
 fn v59_vram_lru_eviction_and_facade_camera_invariance() {
-    use prototype_rtx::bridge::facade_glow::{quantize_facade_controls, FACADE_CACHE_SIZE};
+    use prototype_rtx::bridge::facade_glow::{
+        facade_fallback_distance, facade_partition_range, quantize_facade_controls,
+        FACADE_CACHE_SIZE, FACADE_EMPTY_CACHE_SIZE, FACADE_LOD_RESERVED_SLOTS, FACADE_NEAR_SLOTS,
+    };
     use prototype_rtx::bridge::vram_guard::select_lru_evict_slot;
     use std::collections::HashSet;
 
-    // Hard bounded pool size <= 64 slots (~85 MiB max).
-    assert!(FACADE_CACHE_SIZE <= 64);
+    // Hard bounded partitioned pool: large enough for all ~150 night Manhattan facades while
+    // strictly capped (<< V58's unbounded 6,689-texture leak), with dedicated LOD reservation
+    // and zero-VRAM empty-wall table.
+    assert!((192..=256).contains(&FACADE_CACHE_SIZE));
+    assert!(FACADE_LOD_RESERVED_SLOTS >= 32);
+    assert!(FACADE_EMPTY_CACHE_SIZE >= 256);
+    assert_eq!(facade_partition_range(false), (0, FACADE_NEAR_SLOTS));
+    assert_eq!(facade_partition_range(true), (FACADE_NEAR_SLOTS, FACADE_CACHE_SIZE));
+    assert_eq!(FACADE_NEAR_SLOTS + FACADE_LOD_RESERVED_SLOTS, FACADE_CACHE_SIZE);
+
+    // Same-source ToD fallback must preserve exact quantized offset and never light up dark walls.
+    assert!(facade_fallback_distance(&[0.375, 1.375, 0.375], &[0.25, 1.375, 0.375], false).is_some());
+    assert!(facade_fallback_distance(&[0.375, 1.375, 0.0], &[0.375, 1.375, 0.375], false).is_none());
+    assert!(facade_fallback_distance(&[0.0, 1.375, 0.375], &[0.375, 1.375, 0.375], false).is_none());
+    assert!(facade_fallback_distance(&[0.125, 1.375, 3.0], &[0.375, 1.375, 3.0], true).is_none());
+    assert!(facade_fallback_distance(&[0.375, 1.375, 3.0], &[0.25, 1.375, 3.0], true).is_some());
 
     // LRU selector prefers empty slots first.
     let occ = [true, false, true, true];
@@ -3082,6 +3099,113 @@ fn v59_vram_lru_eviction_and_facade_camera_invariance() {
         lod_offsets.len()
     );
     assert_eq!(quantize_facade_controls(0.75, 1.0, 0.0, true)[2], 0.0);
+
+    // V60.4: LOD (`60F8`) lights quantization preserves 1/16 night density (`0.312 -> 0.3125`),
+    // aligns sunset dusk (`0.196 -> 0.25`) with glowing near facades, and keeps daytime / `<= 0.18` off.
+    use prototype_rtx::bridge::facade_glow::{compute_lod_lightmap_rgb, compute_lod_room_grid};
+    assert_eq!(quantize_facade_controls(0.0008, 0.48, 75.0, true)[0], 0.0);
+    assert_eq!(quantize_facade_controls(0.18, 1.0, 75.0, true)[0], 0.125);
+    assert_eq!(quantize_facade_controls(0.196, 0.948, 75.0, true)[0], 0.25);
+    assert_eq!(quantize_facade_controls(0.312, 1.36, 75.0, true)[0], 0.3125);
+
+    // Non-uniform noise at narrow dusk `[0.25, 1.0, 3.0]` must light rooms across all 19 archetypes
+    // (previously `x / 64000` collapsed all 8 columns to `ix = 0`, producing 0/153 lit LOD towers).
+    for seed in 0..19u64 {
+        let (rooms, max_r) = compute_lod_room_grid(&[0.25, 1.0, 3.0], seed * 0x9e37_79b9, |u, v, sh| {
+            let ix = ((u * 128.0).floor() as u32) & 0x7f;
+            let iy = ((v * 128.0).floor() as u32) & 0x7f;
+            let h = ix
+                .wrapping_mul(374_761_393)
+                .wrapping_add(iy.wrapping_mul(668_265_263))
+                .wrapping_add(sh.wrapping_mul(1442695041));
+            ((h ^ (h >> 13)) & 255) as f32 / 255.0
+        });
+        let lit_tiles = rooms.iter().filter(|&&r| r > 0.0).count();
+        assert!(
+            max_r >= 0.18 && lit_tiles >= 1,
+            "LOD seed {seed} produced dark tower at dusk (max_r={max_r}, lit_tiles={lit_tiles})"
+        );
+    }
+    // Daytime (`lights = 0.0`) stays strictly dark.
+    assert_eq!(compute_lod_room_grid(&[0.0, 0.5, 3.0], 1, |_, _, _| 0.25).1, 0.0);
+    // Uniform noise whose exact `select = frac(3 * 3 * 64/255) = 0.2588 > 0.25` stays strictly dark.
+    assert_eq!(
+        compute_lod_room_grid(&[0.25, 1.0, 3.0], 1, |_, _, _| 64.0 / 255.0).1,
+        0.0
+    );
+    // LightMap representative RGB keeps already-bright maps untouched, lifts dim city averages
+    // while preserving warm chromaticity, and keeps pure black dark.
+    assert_eq!(compute_lod_lightmap_rgb(&[0xffff_cc80; 16]), 0x00ff_cc80);
+    assert_eq!(compute_lod_lightmap_rgb(&[0xff00_0000; 16]), 0x0000_0000);
+    let lifted = compute_lod_lightmap_rgb(&[0xff3c_301e; 16]);
+    let (lr, lg, lb) = ((lifted >> 16) & 255, (lifted >> 8) & 255, lifted & 255);
+    assert!(lr >= 200 && lr > lg && lg > lb, "dim warm lightmap should lift cleanly: {lifted:06X}");
+
+    // V60.5: Horizon skyline (`8F297D9055937476`) dynamic city-lights overlay.
+    use prototype_rtx::bridge::facade_glow::{
+        bake_horizon_skyline_lights, downsample_horizon_mip, horizon_night_fade,
+        is_facade_glow_pair, HORIZON_SIDE,
+    };
+    assert!(is_facade_glow_pair(0x8F29_7D90_5593_7476, 0x7800_59C2_ECAF_5BBE));
+    assert_eq!(horizon_night_fade(0.0008, 0.48), 0.0);
+    assert_eq!(horizon_night_fade(0.13, 1.0), 0.0);
+    let dusk_fade = horizon_night_fade(0.196, 0.95);
+    assert!((0.25..0.60).contains(&dusk_fade), "unexpected dusk fade {dusk_fade}");
+    assert_eq!(horizon_night_fade(0.312, 1.36), 1.0);
+    assert_eq!(horizon_night_fade(f32::NAN, 1.0), 0.0);
+
+    // Build a synthetic 128x128 8-strip horizon atlas matching Prototype's upside-down strip layout
+    // (row % 16 == 0..9 opaque, row % 16 == 10..15 transparent sky gap) and assert ZERO sky leakage.
+    let mut syn = vec![0u32; 128 * 128];
+    for s in 0..8usize {
+        for ly in 0..10usize {
+            let y = s * 16 + ly;
+            for x in 0..128usize {
+                syn[y * 128 + x] = 0xff40_4040;
+            }
+        }
+    }
+    let baked = bake_horizon_skyline_lights(128, 128, &syn);
+    assert_eq!(baked.len(), (HORIZON_SIDE * HORIZON_SIDE) as usize);
+    let mut lit_px = 0usize;
+    let mut leaked_px = 0usize;
+    let mut baseline_px = 0usize;
+    let strip_dh = HORIZON_SIDE / 8;
+    for y in 0..HORIZON_SIDE {
+        let sy = (y * 128) / HORIZON_SIDE;
+        let in_baseline_margin = (y % strip_dh) < 4;
+        for x in 0..HORIZON_SIDE {
+            let sx = (x * 128) / HORIZON_SIDE;
+            let p = baked[(y * HORIZON_SIDE + x) as usize];
+            let a = (p >> 24) & 255;
+            if (syn[(sy * 128 + sx) as usize] >> 24) == 0 {
+                if a > 0 {
+                    leaked_px += 1;
+                }
+            } else if a > 0 {
+                lit_px += 1;
+                if in_baseline_margin {
+                    baseline_px += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(leaked_px, 0, "horizon lights must never leak into transparent sky");
+    assert_eq!(baseline_px, 0, "baseline hp=0..3 margin must remain strictly zero to avoid solid glow bands");
+    assert!(
+        (400..12_000).contains(&lit_px),
+        "horizon lights should be sparse delicate pinpoints (no full glow sheet), got {lit_px}"
+    );
+
+    // Energy-conserving mip downsample box-averages alpha (no GI/water reflection inflation)
+    // and zeroes ultra-faint sub-threshold alpha noise.
+    let mip_in = [0xa0a0_8040u32, 0, 0, 0];
+    let mip_out = downsample_horizon_mip(2, 2, &mip_in);
+    assert_eq!(mip_out.len(), 1);
+    assert_eq!(mip_out[0] >> 24, 40, "mip alpha must box-average (160/4=40): {:08X}", mip_out[0]);
+    assert_eq!(mip_out[0] & 0x00ff_ffff, 0x00a0_8040);
+    let noise_out = downsample_horizon_mip(2, 2, &[0x08ff_c060u32, 0, 0, 0]);
+    assert_eq!(noise_out[0], 0, "sub-threshold mip alpha (<=3) must snap to zero");
 }
 
 #[test]
@@ -4354,6 +4478,151 @@ fn d3d9_pe_export_iat_and_device_adoption_policy() {
     ]);
     assert_eq!(n, 3);
     assert_eq!(&uniq[..n], &[a, b, c]);
+
+    // 5. MSVC x86 RTTI vtable discovery on a synthetic ASLR-relocated PE32 image (`0x5BE3_0000`).
+    use prototype_rtx::policy::d3d9_hook_policy::{
+        parse_pe32_rtti_vtable_rva, parse_remix_bridge_vtable_targets,
+    };
+    let rt_base: u32 = 0x5BE3_0000;
+    let mut rimg = vec![0u8; 0x5000];
+    rimg[0..2].copy_from_slice(b"MZ");
+    write_u32(&mut rimg, 0x3C, 0x80);
+    rimg[0x80..0x84].copy_from_slice(b"PE\0\0");
+    write_u16(&mut rimg, 0x84, 0x014C); // i386
+    write_u16(&mut rimg, 0x86, 3); // .text, .rdata, .data
+    write_u16(&mut rimg, 0x94, 0xE0); // SizeOfOptionalHeader
+    let ropt = 0x80 + 24;
+    write_u16(&mut rimg, ropt, 0x010B); // PE32
+    write_u32(&mut rimg, ropt + 28, 0x1000_0000); // original ImageBase (relocated to rt_base)
+    write_u32(&mut rimg, ropt + 56, 0x5000); // SizeOfImage
+    let write_sec = |buf: &mut [u8], idx: usize, name: &[u8; 8], va: u32, sz: u32, ch: u32| {
+        let o = ropt + 0xE0 + idx * 40;
+        buf[o..o + 8].copy_from_slice(name);
+        write_u32(buf, o + 8, sz);
+        write_u32(buf, o + 12, va);
+        write_u32(buf, o + 16, sz);
+        write_u32(buf, o + 20, va);
+        write_u32(buf, o + 36, ch);
+    };
+    write_sec(&mut rimg, 0, b".text\0\0\0", 0x1000, 0x1000, 0x6000_0020);
+    write_sec(&mut rimg, 1, b".rdata\0\0", 0x2000, 0x2000, 0x4000_0040);
+    write_sec(&mut rimg, 2, b".data\0\0\0", 0x4000, 0x1000, 0xC000_0040);
+
+    // Helper inserting TypeDescriptor (.data) + COL (.rdata) + vtbl[-1] (.rdata) + slots.
+    let add_rtti = |buf: &mut [u8],
+                    td_rva: usize,
+                    name: &[u8],
+                    col_rva: usize,
+                    offset_field: u32,
+                    vtbl_rva: usize,
+                    slots: &[(usize, u32)]| {
+        write_cstr(buf, td_rva + 8, name);
+        write_u32(buf, col_rva, 0); // signature
+        write_u32(buf, col_rva + 4, offset_field);
+        write_u32(buf, col_rva + 8, 0); // cdOffset
+        write_u32(buf, col_rva + 12, rt_base + td_rva as u32);
+        write_u32(buf, col_rva + 16, rt_base + 0x2010); // dummy pClassDescriptor inside image
+        write_u32(buf, vtbl_rva - 4, rt_base + col_rva as u32);
+        for &(slot, fn_rva) in slots {
+            write_u32(buf, vtbl_rva + slot * 4, rt_base + fn_rva);
+        }
+    };
+    add_rtti(
+        &mut rimg,
+        0x4020,
+        b".?AVDirect3D9Ex_LSS@@",
+        0x2040,
+        0,
+        0x2200,
+        &[(0, 0x1010), (16, 0x1100), (20, 0x1120)],
+    );
+    // Secondary interface with offset=8 must be skipped in favor of primary offset=0.
+    add_rtti(
+        &mut rimg,
+        0x4060,
+        b".?AV?$Direct3DDevice9Ex_LSS@$00@@",
+        0x2060,
+        8,
+        0x2400,
+        &[(0, 0x1020), (17, 0x1999)],
+    );
+    add_rtti(
+        &mut rimg,
+        0x4060,
+        b".?AV?$Direct3DDevice9Ex_LSS@$00@@",
+        0x2080,
+        0,
+        0x2600,
+        &[
+            (0, 0x1030),
+            (17, 0x1200),
+            (41, 0x1240),
+            (121, 0x1280),
+        ],
+    );
+    add_rtti(
+        &mut rimg,
+        0x40C0,
+        b".?AVDirect3DSwapChain9_LSS@@",
+        0x20A0,
+        0,
+        0x2A00,
+        &[(0, 0x1040), (3, 0x1300)],
+    );
+    // Prefix-similar class name should not match exact NUL-terminated lookup.
+    assert_eq!(
+        parse_pe32_rtti_vtable_rva(&rimg, rt_base, b".?AVDirect3D9Ex_LSS"),
+        None
+    );
+    let syn_targets = parse_remix_bridge_vtable_targets(&rimg, rt_base);
+    assert_eq!(syn_targets.create_device, Some(0x1100));
+    assert_eq!(syn_targets.create_device_ex, Some(0x1120));
+    assert_eq!(syn_targets.present, [None, Some(0x1200)]);
+    assert_eq!(syn_targets.present_ex, [None, Some(0x1280)]);
+    assert_eq!(syn_targets.begin_scene, [None, Some(0x1240)]);
+    assert_eq!(syn_targets.swapchain_present, Some(0x1300));
+
+    // 6. Verify real on-disk Remix Plus v2.0.0 & v1 d3d9.dll RTTI vtables when present.
+    let map_pe_file = |path: &str| -> Option<(Vec<u8>, u32)> {
+        let raw = std::fs::read(path).ok()?;
+        let el = u32::from_le_bytes(raw.get(0x3C..0x40)?.try_into().ok()?) as usize;
+        let nsec = u16::from_le_bytes(raw.get(el + 6..el + 8)?.try_into().ok()?) as usize;
+        let osz = u16::from_le_bytes(raw.get(el + 20..el + 22)?.try_into().ok()?) as usize;
+        let opt = el + 24;
+        let ib = u32::from_le_bytes(raw.get(opt + 28..opt + 32)?.try_into().ok()?);
+        let img_sz = u32::from_le_bytes(raw.get(opt + 56..opt + 60)?.try_into().ok()?) as usize;
+        let hdr_sz = u32::from_le_bytes(raw.get(opt + 60..opt + 64)?.try_into().ok()?) as usize;
+        let mut mapped = vec![0u8; img_sz];
+        let copy_hdr = hdr_sz.min(raw.len()).min(img_sz);
+        mapped[..copy_hdr].copy_from_slice(&raw[..copy_hdr]);
+        for i in 0..nsec {
+            let o = opt + osz + i * 40;
+            let va = u32::from_le_bytes(raw.get(o + 12..o + 16)?.try_into().ok()?) as usize;
+            let rsz = u32::from_le_bytes(raw.get(o + 16..o + 20)?.try_into().ok()?) as usize;
+            let roff = u32::from_le_bytes(raw.get(o + 20..o + 24)?.try_into().ok()?) as usize;
+            let n = rsz.min(raw.len().saturating_sub(roff)).min(img_sz.saturating_sub(va));
+            mapped[va..va + n].copy_from_slice(&raw[roff..roff + n]);
+        }
+        Some((mapped, ib))
+    };
+    if let Some((mapped, ib)) = map_pe_file(r"E:\Prototype (2009)\Prototype\d3d9.dll") {
+        let t = parse_remix_bridge_vtable_targets(&mapped, ib);
+        assert_eq!(t.create_device, Some(0x52D40));
+        assert_eq!(t.create_device_ex, Some(0x52DA0));
+        assert_eq!(t.present, [Some(0x31610), Some(0x31610)]);
+        assert_eq!(t.present_ex, [Some(0x31660), Some(0x31660)]);
+        assert_eq!(t.begin_scene, [Some(0x27E80), Some(0x27C60)]);
+        assert_eq!(t.swapchain_present, Some(0x5A950));
+    }
+    if let Some((mapped, ib)) = map_pe_file(r"E:\prototype-rtx\out\remixplus-v1-backup\d3d9.dll") {
+        let t = parse_remix_bridge_vtable_targets(&mapped, ib);
+        assert_eq!(t.create_device, Some(0x51720));
+        assert_eq!(t.create_device_ex, Some(0x51780));
+        assert_eq!(t.present, [Some(0x2FA00), Some(0x2FA00)]);
+        assert_eq!(t.present_ex, [Some(0x2FA50), Some(0x2FA50)]);
+        assert_eq!(t.begin_scene, [Some(0x26630), Some(0x263D0)]);
+        assert_eq!(t.swapchain_present, Some(0x57F40));
+    }
 }
 
 #[test]
@@ -4772,6 +5041,9 @@ fn numos_sky_sync_math_engine_tod_parsing_and_ini_roundtrip() {
     bundle.sun = SunConfig {
         enabled: true,
         sync_numos: false,
+        sync_numos_moon: false,
+        sync_numos_atmosphere: true,
+        sync_numos_weather: false,
         enable_fallback: true,
         radiance_scale: 2.5,
         numos_intensity_scale: 1.45,
@@ -4780,9 +5052,144 @@ fn numos_sky_sync_math_engine_tod_parsing_and_ini_roundtrip() {
     let updated = update_ini_text(orig_ini, &bundle);
     assert!(updated.contains("; keep comment"));
     assert!(updated.contains("SyncNumos=0"));
+    assert!(updated.contains("SyncNumosMoon=0"));
+    assert!(updated.contains("SyncNumosAtmosphere=1"));
+    assert!(updated.contains("SyncNumosWeather=0"));
     assert!(updated.contains("NumosSunIntensityScale=1.45"));
     let roundtrip = parse_sun_ini(&updated);
     assert_eq!(roundtrip, bundle.sun);
+
+    // 6. Extended Numos moon / atmosphere / weather & vanilla passthrough protocol verification.
+    let clear_noon = compute_numos_atmosphere_params(
+        &SunPose {
+            ray: [0.0, -0.866, 0.5],
+            elevation: 60.0,
+            rotation: 180.0,
+        },
+        [1.15, 1.12, 1.05],
+        Some([0.15, 0.16, 0.18]),
+        1.0,
+    )
+    .unwrap();
+    assert!(!clear_noon.moon_enabled, "midday must disable moon0");
+    assert_eq!(clear_noon.weather_id, "clear");
+    assert!(clear_noon.aerosol_density < 1.15);
+    assert!(clear_noon.sun_shadow_softness_deg < 0.80);
+
+    let night_moon = compute_numos_atmosphere_params(
+        &SunPose {
+            ray: [0.3, -0.5736, -0.76],
+            elevation: 35.0,
+            rotation: 201.0,
+        },
+        [0.05, 0.07, 0.11],
+        Some([0.04, 0.06, 0.10]),
+        1.0,
+    )
+    .unwrap();
+    assert!(night_moon.moon_enabled, "night moon rig must enable moon0");
+    assert!((night_moon.moon_elevation_deg - 35.0).abs() < 0.2);
+    assert!((night_moon.moon_rotation_deg - 201.0).abs() < 0.2);
+    assert!(night_moon.moon_color[2] >= night_moon.moon_color[0]);
+    assert!(night_moon.moon_color[2] >= 2.2, "night moonlight should illuminate clouds: {:?}", night_moon.moon_color);
+    assert!(night_moon.air_tint[2] > night_moon.air_tint[0] + 0.20, "night air_tint should read cool indigo: {:?}", night_moon.air_tint);
+    assert!((0.95..=1.05).contains(&night_moon.sky_indirect_radiance_scale));
+    assert!(night_moon.cloud_color[0] >= 0.92);
+    assert_eq!(night_moon.weather_id, "night");
+
+    let red_zone = compute_numos_atmosphere_params(
+        &SunPose {
+            ray: [0.2, -0.6428, 0.74],
+            elevation: 40.0,
+            rotation: 195.0,
+        },
+        [1.10, 0.62, 0.42],
+        Some([0.48, 0.28, 0.20]),
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(red_zone.weather_id, "infected");
+    assert!(red_zone.aerosol_density > clear_noon.aerosol_density + 0.3);
+    assert!(red_zone.ground_albedo[0] > red_zone.ground_albedo[2]);
+
+    // V60.4: Skydome palette sync for First Mission golden-amber intro (`capture_20261206_210045_762`),
+    // clean untouched Earth blue midday, and dusty-rose sunset (`capture_20261206_204624_151`).
+    use prototype_rtx::math::sun_math::{
+        compute_numos_atmosphere_params_with_palette, SkydomePalette,
+    };
+    let intro_palette = SkydomePalette {
+        cloud_rgb: [3.028, 1.317, 0.371],
+        decay_rgb: [0.705, 0.412, 0.216],
+        sky_rgb: [0.881, 0.444, 0.131],
+        horizon_rgb: [0.553, 0.360, 0.278],
+    };
+    let intro_amber = compute_numos_atmosphere_params_with_palette(
+        &SunPose {
+            ray: [0.134, -0.817, 0.561],
+            elevation: 54.74,
+            rotation: 193.5,
+        },
+        [1.0, 0.472, 0.318],
+        None,
+        Some(intro_palette),
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(intro_amber.weather_id, "infected");
+    assert!(
+        intro_amber.aerosol_density <= 1.55,
+        "infected aerosol must avoid whiteout: {}",
+        intro_amber.aerosol_density
+    );
+    assert!(
+        intro_amber.sun_illuminance[2] / intro_amber.sun_illuminance[0] < 0.48,
+        "intro sun must keep rich golden chromaticity: {:?}",
+        intro_amber.sun_illuminance
+    );
+    assert!(
+        intro_amber.air_tint[0] > 0.95 && intro_amber.air_tint[2] < 0.35,
+        "intro airTint must warm high-sun Rayleigh sky: {:?}",
+        intro_amber.air_tint
+    );
+    assert!(
+        intro_amber.aerosol_tint[0] > 0.95 && intro_amber.aerosol_tint[2] < 0.65,
+        "intro aerosolTint must warm horizon haze: {:?}",
+        intro_amber.aerosol_tint
+    );
+    assert!(intro_amber.cloud_color[0] > intro_amber.cloud_color[2]);
+
+    let blue_day = compute_numos_atmosphere_params_with_palette(
+        &SunPose {
+            ray: [0.0, -0.866, 0.5],
+            elevation: 60.0,
+            rotation: 180.0,
+        },
+        [1.12, 1.10, 1.06],
+        Some([0.16, 0.18, 0.22]),
+        Some(SkydomePalette {
+            cloud_rgb: [1.0, 1.0, 1.0],
+            decay_rgb: [0.9, 0.92, 0.95],
+            sky_rgb: [0.35, 0.62, 1.0],
+            horizon_rgb: [0.72, 0.84, 1.0],
+        }),
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(blue_day.air_tint, [1.0, 1.0, 1.0]);
+    assert_eq!(blue_day.aerosol_tint, [1.0, 1.0, 1.0]);
+    assert_eq!(blue_day.cloud_color, [1.0, 1.0, 1.0]);
+
+    use prototype_rtx::policy::sky_reader_protocol::{
+        is_raytracing_disabled, SkyReaderSnapshot, SkyReaderState, SKY_READER_MAGIC,
+    };
+    assert_eq!(std::mem::size_of::<SkyReaderState>(), 32);
+    assert_eq!(SKY_READER_MAGIC, 0x1953_5951);
+    assert_eq!(SkyReaderSnapshot::default().rt_enabled, -1);
+    assert!(is_raytracing_disabled(1, 0, 100));
+    assert!(!is_raytracing_disabled(1, 1, 100));
+    assert!(!is_raytracing_disabled(1, -1, 100));
+    assert!(!is_raytracing_disabled(0, 0, 100));
+    assert!(!is_raytracing_disabled(1, 0, 2000));
 }
 
 #[test]
@@ -5473,4 +5880,36 @@ fn v22_signature_scan_matches_reference_engine_dll() {
             "Lights resolver must remain isolated from culling failure"
         );
     }
+}
+
+#[test]
+fn vram_guard_frame_sync_prevents_vanilla_drift_eviction() {
+    use prototype_rtx::bridge::vram_guard::{effective_retire_base_frame, is_frame_age_stale};
+
+    // Normal staleness threshold (e.g. 1800 idle frames).
+    assert!(!is_frame_age_stale(1000, 1000, 1800));
+    assert!(!is_frame_age_stale(2799, 1000, 1800));
+    assert!(is_frame_age_stale(2800, 1000, 1800));
+
+    // Clock inversion (last_used ahead of current_frame) must NEVER wrap into a false eviction.
+    assert!(!is_frame_age_stale(1000, 1001, 1800));
+    assert!(!is_frame_age_stale(1000, 4000, 1800));
+
+    // u32 wrap-around across u32::MAX behaves monotonically.
+    let near_max = u32::MAX - 10;
+    assert!(!is_frame_age_stale(near_max.wrapping_add(1799), near_max, 1800));
+    assert!(is_frame_age_stale(near_max.wrapping_add(1800), near_max, 1800));
+    assert!(!is_frame_age_stale(near_max, near_max.wrapping_add(5), 1800));
+
+    // Simulated vanilla passthrough drift: global frame raced 2800 frames ahead of texture_bridge.
+    assert_eq!(effective_retire_base_frame(4200, 7000), 7000);
+    assert_eq!(effective_retire_base_frame(7005, 7000), 7005);
+    assert_eq!(
+        effective_retire_base_frame(near_max, near_max.wrapping_add(2800)),
+        near_max.wrapping_add(2800)
+    );
+    assert_eq!(
+        effective_retire_base_frame(near_max.wrapping_add(15), near_max),
+        near_max.wrapping_add(15)
+    );
 }

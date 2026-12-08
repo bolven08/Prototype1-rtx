@@ -114,6 +114,7 @@ unsafe fn start(state: &mut SkyClientState) -> bool {
     (*state.shared).magic = SKY_READER_MAGIC;
     (*state.shared).client_tick.store(now as i32, Ordering::SeqCst);
     (*state.shared).sky_mode = -1;
+    (*state.shared).rt_enabled = -1;
 
     let command = format!("\"{}\" {} \"{}\"", helper, pid, map_name);
     let mut command_wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
@@ -171,6 +172,7 @@ pub fn read_remix_sky_mode(result: &mut SkyReaderSnapshot) -> bool {
             result.status = std::ptr::read_volatile(&shared.status);
             result.sky_mode = std::ptr::read_volatile(&shared.sky_mode);
             result.server_pid = std::ptr::read_volatile(&shared.server_pid);
+            result.rt_enabled = std::ptr::read_volatile(&shared.rt_enabled);
             if sequence == shared.sequence.load(Ordering::SeqCst) {
                 return result.magic == SKY_READER_MAGIC
                     && GetTickCount().wrapping_sub(result.tick) <= 1500;

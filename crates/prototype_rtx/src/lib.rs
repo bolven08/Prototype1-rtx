@@ -22,23 +22,24 @@ use crate::engine::identity::{identify_remix_bridge, ptr_in_module, RemixBridgeI
 use crate::engine::lights::install_engine_lights_hook;
 use crate::engine::visibility::install_engine_visibility_hooks;
 use crate::ffi::d3d9::{
-    com_query_interface, com_release, com_vtable, succeeded, D3DDISPLAYMODEEX, D3DDEVTYPE,
-    D3DPRESENT_PARAMETERS, DWORD, HRESULT, IDirect3D9, IDirect3D9Ex, IDirect3DDevice9,
-    IDirect3DDevice9Ex, IID_IDIRECT3D9EX, IID_IDIRECT3DDEVICE9EX, D3D_SDK_VERSION, E_FAIL, S_OK,
-    UINT,
+    com_query_interface, com_release, com_vtable, dev_get_back_buffer, dev_get_creation_parameters,
+    succeeded, surf_get_desc, D3DBACKBUFFER_TYPE_MONO, D3DDEVICE_CREATION_PARAMETERS,
+    D3DDISPLAYMODEEX, D3DDEVTYPE, D3DPRESENT_PARAMETERS, D3DSURFACE_DESC, DWORD, HRESULT,
+    IDirect3D9, IDirect3D9Ex, IDirect3DDevice9, IDirect3DDevice9Ex, IDirect3DSurface9,
+    IID_IDIRECT3D9EX, IID_IDIRECT3DDEVICE9EX, D3D_SDK_VERSION, E_FAIL, S_OK, UINT,
 };
 use crate::ffi::minhook::{
-    MH_CreateHook, MH_DisableHook, MH_EnableHook, MH_Initialize, MH_RemoveHook,
-    MH_ERROR_ALREADY_INITIALIZED, MH_OK,
+    MH_CreateHook, MH_EnableHook, MH_Initialize, MH_RemoveHook, MH_ERROR_ALREADY_INITIALIZED, MH_OK,
 };
 use crate::policy::d3d9_hook_policy::{
     collect_unique_non_null, decide_device_adoption, describe_code_addr, is_dummy_probe_device,
-    resolve_pe_export_in_module, resolve_pe_iat_target, DeviceAdoptionDecision, PeExportLookup,
+    read_code_prefix_hex, resolve_pe_export_in_module, resolve_pe_iat_target,
+    resolve_remix_bridge_vtable_targets, DeviceAdoptionDecision, PeExportLookup,
 };
 use crate::sync::SrwLock;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HINSTANCE, HMODULE, HWND, RECT, TRUE};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleHandleA, GetProcAddress,
@@ -64,6 +65,20 @@ type PresentExFn = unsafe extern "system" fn(
     *const c_void,
     DWORD,
 ) -> HRESULT;
+
+type BeginSceneFn = unsafe extern "system" fn(*mut IDirect3DDevice9) -> HRESULT;
+
+type SwapChainPresentFn = unsafe extern "system" fn(
+    *mut c_void,
+    *const RECT,
+    *const RECT,
+    HWND,
+    *const c_void,
+    DWORD,
+) -> HRESULT;
+
+type SwapChainGetDeviceFn =
+    unsafe extern "system" fn(*mut c_void, *mut *mut IDirect3DDevice9) -> HRESULT;
 
 type CreateDeviceFn = unsafe extern "system" fn(
     *mut IDirect3D9,
@@ -127,14 +142,18 @@ static D3D_CREATE9_HOOKS: MultiHookTable = MultiHookTable::new();
 static D3D_CREATE9_EX_HOOKS: MultiHookTable = MultiHookTable::new();
 static CREATE_DEVICE_HOOKS: MultiHookTable = MultiHookTable::new();
 static CREATE_DEVICE_EX_HOOKS: MultiHookTable = MultiHookTable::new();
+static PRESENT_HOOKS: MultiHookTable = MultiHookTable::new();
+static PRESENT_EX_HOOKS: MultiHookTable = MultiHookTable::new();
+static BEGIN_SCENE_HOOKS: MultiHookTable = MultiHookTable::new();
+static SWAPCHAIN_PRESENT_HOOKS: MultiHookTable = MultiHookTable::new();
 
-static PRESENT_TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_PRESENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static PRESENT_EX_TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_PRESENT_EX: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static LATE_ADOPT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static PRESENT_SEEN: AtomicBool = AtomicBool::new(false);
+static LATE_ADOPT_DIAG_LOGS: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static IN_INTERNAL_D3D_PROBE: Cell<u32> = const { Cell::new(0) };
+    static IN_CREATE_DEVICE: Cell<u32> = const { Cell::new(0) };
     static IN_PRESENT_HOOK: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -156,6 +175,103 @@ impl Drop for ThreadCounterGuard {
 #[inline]
 fn in_internal_d3d_probe() -> bool {
     IN_INTERNAL_D3D_PROBE.with(|c| c.get() != 0)
+}
+
+#[inline]
+fn in_create_device() -> bool {
+    IN_CREATE_DEVICE.with(|c| c.get() != 0)
+}
+
+struct AtomicFlagGuard(&'static AtomicBool);
+
+impl AtomicFlagGuard {
+    fn try_acquire(flag: &'static AtomicBool) -> Option<Self> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(Self(flag))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Safely adopts an already-created `IDirect3DDevice9*` from the game's render thread whenever
+/// `CreateDevice` executed before our background init thread installed its hook, or was bypassed
+/// by an ASI loader / third-party overlay wrapper. Always invoked strictly outside
+/// `BeginScene..EndScene` (before `BeginScene`, or inside `Present` / `PresentEx` / `SwapChain::Present`).
+unsafe fn try_adopt_late_device(p_dev: *mut IDirect3DDevice9, source: &str) {
+    if p_dev.is_null() || in_internal_d3d_probe() || in_create_device() {
+        return;
+    }
+    let cur = active_device();
+    if !cur.is_null() {
+        if cur == p_dev || ACTIVE_DEVICE_IN_D3D9.load(Ordering::Acquire) {
+            return;
+        }
+        let d3d9_mod = D3D9_MODULE.load(Ordering::Acquire) as HMODULE;
+        let vtbl = com_vtable(p_dev.cast());
+        if vtbl.is_null() || d3d9_mod.is_null() || !ptr_in_module(d3d9_mod, *vtbl.add(17)) {
+            return;
+        }
+    }
+    let Some(_guard) = AtomicFlagGuard::try_acquire(&LATE_ADOPT_IN_PROGRESS) else {
+        return;
+    };
+    let mut bb: *mut IDirect3DSurface9 = std::ptr::null_mut();
+    let hr_bb = dev_get_back_buffer(p_dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &mut bb);
+    if !succeeded(hr_bb) || bb.is_null() {
+        if LATE_ADOPT_DIAG_LOGS.fetch_add(1, Ordering::Relaxed) < 4 {
+            log_msg!(
+                "[PROTO-RTX] Late adoption ({}) deferred: dev={:p} GetBackBuffer hr={:#010X}\n",
+                source,
+                p_dev,
+                hr_bb as u32
+            );
+        }
+        return;
+    }
+    let mut desc = D3DSURFACE_DESC::default();
+    let hr_desc = surf_get_desc(bb, &mut desc);
+    com_release(bb);
+    if !succeeded(hr_desc) {
+        if LATE_ADOPT_DIAG_LOGS.fetch_add(1, Ordering::Relaxed) < 4 {
+            log_msg!(
+                "[PROTO-RTX] Late adoption ({}) deferred: dev={:p} GetDesc hr={:#010X}\n",
+                source,
+                p_dev,
+                hr_desc as u32
+            );
+        }
+        return;
+    }
+    let mut cp = D3DDEVICE_CREATION_PARAMETERS::default();
+    let device_type = if succeeded(dev_get_creation_parameters(p_dev, &mut cp)) {
+        cp.device_type
+    } else {
+        1 // D3DDEVTYPE_HAL
+    };
+    if is_dummy_probe_device(desc.width, desc.height, device_type) {
+        if LATE_ADOPT_DIAG_LOGS.fetch_add(1, Ordering::Relaxed) < 2 {
+            log_msg!(
+                "[PROTO-RTX] Late adoption ({}) ignoring dummy probe dev={:p} bb={}x{} type={}\n",
+                source,
+                p_dev,
+                desc.width,
+                desc.height,
+                device_type
+            );
+        }
+        return;
+    }
+    on_device_created(p_dev, desc.width, desc.height, device_type, source);
 }
 
 unsafe fn install_multi_hook(
@@ -221,34 +337,49 @@ unsafe fn install_multi_hook(
 }
 
 // ============================================================================
-// Present / PresentEx Detours (With Re-entrancy Guard)
+// Present / PresentEx / BeginScene / SwapChain::Present Multi-Slot Detours
+// (With Re-entrancy Guard & Late Device Adoption — Never Self-Unhooks)
 // ============================================================================
 
-unsafe extern "system" fn hooked_present(
+#[inline]
+unsafe fn maybe_trigger_late_adopt(p_dev: *mut IDirect3DDevice9, source: &str) {
+    let cur = active_device();
+    if cur.is_null() || (!ACTIVE_DEVICE_IN_D3D9.load(Ordering::Relaxed) && cur != p_dev) {
+        try_adopt_late_device(p_dev, source);
+    }
+}
+
+unsafe fn hooked_present_common(
+    slot: usize,
     p_dev: *mut IDirect3DDevice9,
     a: *const RECT,
     b: *const RECT,
     c: HWND,
     d: *const c_void,
 ) -> HRESULT {
-    let orig_ptr = ORIG_PRESENT.load(Ordering::Acquire);
+    let orig_ptr = PRESENT_HOOKS.orig(slot);
     if orig_ptr.is_null() {
         return S_OK;
     }
     let orig: PresentFn = std::mem::transmute(orig_ptr);
     let outer_present = IN_PRESENT_HOOK.with(|g| g.get() == 0);
-    if outer_present && p_dev == active_device() {
-        let _reent = ThreadCounterGuard::enter(&IN_PRESENT_HOOK);
-        let _order = submission_order().lock();
-        crate::overlay::imgui_menu::render_overlay_on_present(p_dev);
-        on_frame_begin(p_dev);
-        let _timer = RenderFrameRegion::new(FrameRegion::Present);
-        return orig(p_dev, a, b, c, d);
+    if outer_present {
+        maybe_trigger_late_adopt(p_dev, "LatePresent");
+        if p_dev == active_device() {
+            PRESENT_SEEN.store(true, Ordering::Relaxed);
+            let _reent = ThreadCounterGuard::enter(&IN_PRESENT_HOOK);
+            let _order = submission_order().lock();
+            crate::overlay::imgui_menu::render_overlay_on_present(p_dev);
+            on_frame_begin(p_dev);
+            let _timer = RenderFrameRegion::new(FrameRegion::Present);
+            return orig(p_dev, a, b, c, d);
+        }
     }
     orig(p_dev, a, b, c, d)
 }
 
-unsafe extern "system" fn hooked_present_ex(
+unsafe fn hooked_present_ex_common(
+    slot: usize,
     p_dev_ex: *mut IDirect3DDevice9Ex,
     a: *const RECT,
     b: *const RECT,
@@ -256,60 +387,204 @@ unsafe extern "system" fn hooked_present_ex(
     d: *const c_void,
     flags: DWORD,
 ) -> HRESULT {
-    let orig_ptr = ORIG_PRESENT_EX.load(Ordering::Acquire);
+    let orig_ptr = PRESENT_EX_HOOKS.orig(slot);
     if orig_ptr.is_null() {
         return S_OK;
     }
     let orig: PresentExFn = std::mem::transmute(orig_ptr);
     let p_dev = p_dev_ex as *mut IDirect3DDevice9;
     let outer_present = IN_PRESENT_HOOK.with(|g| g.get() == 0);
-    if outer_present && p_dev == active_device() {
-        let _reent = ThreadCounterGuard::enter(&IN_PRESENT_HOOK);
-        let _order = submission_order().lock();
-        crate::overlay::imgui_menu::render_overlay_on_present(p_dev);
-        on_frame_begin(p_dev);
-        let _timer = RenderFrameRegion::new(FrameRegion::Present);
-        return orig(p_dev_ex, a, b, c, d, flags);
+    if outer_present {
+        maybe_trigger_late_adopt(p_dev, "LatePresentEx");
+        if p_dev == active_device() {
+            PRESENT_SEEN.store(true, Ordering::Relaxed);
+            let _reent = ThreadCounterGuard::enter(&IN_PRESENT_HOOK);
+            let _order = submission_order().lock();
+            crate::overlay::imgui_menu::render_overlay_on_present(p_dev);
+            on_frame_begin(p_dev);
+            let _timer = RenderFrameRegion::new(FrameRegion::Present);
+            return orig(p_dev_ex, a, b, c, d, flags);
+        }
     }
     orig(p_dev_ex, a, b, c, d, flags)
+}
+
+unsafe fn hooked_begin_scene_common(slot: usize, p_dev: *mut IDirect3DDevice9) -> HRESULT {
+    let orig_ptr = BEGIN_SCENE_HOOKS.orig(slot);
+    if orig_ptr.is_null() {
+        return S_OK;
+    }
+    // Single-branch fast path once the real device is active; runs strictly before BeginScene
+    // so late adoption occurs outside BeginScene..EndScene and routes frame 1 immediately.
+    maybe_trigger_late_adopt(p_dev, "LateBeginScene");
+    let orig: BeginSceneFn = std::mem::transmute(orig_ptr);
+    orig(p_dev)
+}
+
+unsafe fn hooked_swapchain_present_common(
+    slot: usize,
+    p_sc: *mut c_void,
+    a: *const RECT,
+    b: *const RECT,
+    c: HWND,
+    d: *const c_void,
+    flags: DWORD,
+) -> HRESULT {
+    let orig_ptr = SWAPCHAIN_PRESENT_HOOKS.orig(slot);
+    if orig_ptr.is_null() {
+        return S_OK;
+    }
+    let orig: SwapChainPresentFn = std::mem::transmute(orig_ptr);
+    let outer_present = IN_PRESENT_HOOK.with(|g| g.get() == 0);
+    if outer_present && !p_sc.is_null() {
+        let cur = active_device();
+        let need_device_lookup = cur.is_null()
+            || !ACTIVE_DEVICE_IN_D3D9.load(Ordering::Relaxed)
+            || !PRESENT_SEEN.load(Ordering::Relaxed);
+        if need_device_lookup && !in_internal_d3d_probe() && !in_create_device() {
+            let vtbl = com_vtable(p_sc);
+            if !vtbl.is_null() {
+                let get_dev: SwapChainGetDeviceFn = std::mem::transmute(*vtbl.add(8));
+                let mut p_dev: *mut IDirect3DDevice9 = std::ptr::null_mut();
+                if succeeded(get_dev(p_sc, &mut p_dev)) && !p_dev.is_null() {
+                    maybe_trigger_late_adopt(p_dev, "LateSwapChainPresent");
+                    let should_drive_frame =
+                        !PRESENT_SEEN.load(Ordering::Relaxed) && p_dev == active_device();
+                    if should_drive_frame {
+                        let _reent = ThreadCounterGuard::enter(&IN_PRESENT_HOOK);
+                        let _order = submission_order().lock();
+                        crate::overlay::imgui_menu::render_overlay_on_present(p_dev);
+                        on_frame_begin(p_dev);
+                        com_release(p_dev);
+                        let _timer = RenderFrameRegion::new(FrameRegion::Present);
+                        return orig(p_sc, a, b, c, d, flags);
+                    }
+                    com_release(p_dev);
+                }
+            }
+        }
+    }
+    orig(p_sc, a, b, c, d, flags)
+}
+
+macro_rules! define_present_stub {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(
+            p_dev: *mut IDirect3DDevice9,
+            a: *const RECT,
+            b: *const RECT,
+            c: HWND,
+            d: *const c_void,
+        ) -> HRESULT {
+            hooked_present_common($slot, p_dev, a, b, c, d)
+        }
+    };
+}
+
+macro_rules! define_present_ex_stub {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(
+            p_dev_ex: *mut IDirect3DDevice9Ex,
+            a: *const RECT,
+            b: *const RECT,
+            c: HWND,
+            d: *const c_void,
+            flags: DWORD,
+        ) -> HRESULT {
+            hooked_present_ex_common($slot, p_dev_ex, a, b, c, d, flags)
+        }
+    };
+}
+
+macro_rules! define_begin_scene_stub {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(p_dev: *mut IDirect3DDevice9) -> HRESULT {
+            hooked_begin_scene_common($slot, p_dev)
+        }
+    };
+}
+
+macro_rules! define_swapchain_present_stub {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(
+            p_sc: *mut c_void,
+            a: *const RECT,
+            b: *const RECT,
+            c: HWND,
+            d: *const c_void,
+            flags: DWORD,
+        ) -> HRESULT {
+            hooked_swapchain_present_common($slot, p_sc, a, b, c, d, flags)
+        }
+    };
+}
+
+define_present_stub!(hooked_present_0, 0);
+define_present_stub!(hooked_present_1, 1);
+define_present_stub!(hooked_present_2, 2);
+define_present_stub!(hooked_present_3, 3);
+
+define_present_ex_stub!(hooked_present_ex_0, 0);
+define_present_ex_stub!(hooked_present_ex_1, 1);
+define_present_ex_stub!(hooked_present_ex_2, 2);
+define_present_ex_stub!(hooked_present_ex_3, 3);
+
+define_begin_scene_stub!(hooked_begin_scene_0, 0);
+define_begin_scene_stub!(hooked_begin_scene_1, 1);
+define_begin_scene_stub!(hooked_begin_scene_2, 2);
+define_begin_scene_stub!(hooked_begin_scene_3, 3);
+
+define_swapchain_present_stub!(hooked_swapchain_present_0, 0);
+define_swapchain_present_stub!(hooked_swapchain_present_1, 1);
+define_swapchain_present_stub!(hooked_swapchain_present_2, 2);
+define_swapchain_present_stub!(hooked_swapchain_present_3, 3);
+
+unsafe fn hook_present_target(target: *mut c_void) {
+    let stubs = [
+        hooked_present_0 as *mut c_void,
+        hooked_present_1 as *mut c_void,
+        hooked_present_2 as *mut c_void,
+        hooked_present_3 as *mut c_void,
+    ];
+    let _ = install_multi_hook(&PRESENT_HOOKS, stubs, target, "Present");
+}
+
+unsafe fn hook_present_ex_target(target: *mut c_void) {
+    let stubs = [
+        hooked_present_ex_0 as *mut c_void,
+        hooked_present_ex_1 as *mut c_void,
+        hooked_present_ex_2 as *mut c_void,
+        hooked_present_ex_3 as *mut c_void,
+    ];
+    let _ = install_multi_hook(&PRESENT_EX_HOOKS, stubs, target, "PresentEx");
+}
+
+unsafe fn hook_begin_scene_target(target: *mut c_void) {
+    let stubs = [
+        hooked_begin_scene_0 as *mut c_void,
+        hooked_begin_scene_1 as *mut c_void,
+        hooked_begin_scene_2 as *mut c_void,
+        hooked_begin_scene_3 as *mut c_void,
+    ];
+    let _ = install_multi_hook(&BEGIN_SCENE_HOOKS, stubs, target, "BeginScene");
+}
+
+unsafe fn hook_swapchain_present_target(target: *mut c_void) {
+    let stubs = [
+        hooked_swapchain_present_0 as *mut c_void,
+        hooked_swapchain_present_1 as *mut c_void,
+        hooked_swapchain_present_2 as *mut c_void,
+        hooked_swapchain_present_3 as *mut c_void,
+    ];
+    let _ = install_multi_hook(&SWAPCHAIN_PRESENT_HOOKS, stubs, target, "SwapChain::Present");
 }
 
 unsafe fn rebind_present_hooks(p_dev: *mut IDirect3DDevice9) {
     if p_dev.is_null() {
         return;
     }
-    let _guard = HOOK_REG_LOCK.write();
     let present_addr = *com_vtable(p_dev.cast()).add(17);
-    let prev_present = PRESENT_TARGET.load(Ordering::Acquire);
-    if prev_present != present_addr {
-        if !prev_present.is_null() {
-            MH_DisableHook(prev_present);
-            MH_RemoveHook(prev_present);
-            PRESENT_TARGET.store(std::ptr::null_mut(), Ordering::Release);
-            ORIG_PRESENT.store(std::ptr::null_mut(), Ordering::Release);
-        }
-        let mut orig: *mut c_void = std::ptr::null_mut();
-        let st = MH_CreateHook(present_addr, hooked_present as *mut c_void, &mut orig);
-        if st == MH_OK {
-            ORIG_PRESENT.store(orig, Ordering::Release);
-            if MH_EnableHook(present_addr) == MH_OK {
-                PRESENT_TARGET.store(present_addr, Ordering::Release);
-                log_msg!(
-                    "[PROTO-RTX] Hooked Present at {}\n",
-                    describe_code_addr(present_addr)
-                );
-            } else {
-                MH_RemoveHook(present_addr);
-                ORIG_PRESENT.store(std::ptr::null_mut(), Ordering::Release);
-            }
-        } else {
-            log_msg!(
-                "[PROTO-RTX] WARNING: Failed to hook Present at {} status={}\n",
-                describe_code_addr(present_addr),
-                st
-            );
-        }
-    }
+    hook_present_target(present_addr);
 
     // If the device implements IDirect3DDevice9Ex, also hook PresentEx (vtable slot 121)
     // whenever it points to a distinct function from Present.
@@ -317,31 +592,7 @@ unsafe fn rebind_present_hooks(p_dev: *mut IDirect3DDevice9) {
         let present_ex_addr = *com_vtable(p_ex).add(121);
         com_release(p_ex);
         if !present_ex_addr.is_null() && present_ex_addr != present_addr {
-            let prev_ex = PRESENT_EX_TARGET.load(Ordering::Acquire);
-            if prev_ex != present_ex_addr {
-                if !prev_ex.is_null() {
-                    MH_DisableHook(prev_ex);
-                    MH_RemoveHook(prev_ex);
-                    PRESENT_EX_TARGET.store(std::ptr::null_mut(), Ordering::Release);
-                    ORIG_PRESENT_EX.store(std::ptr::null_mut(), Ordering::Release);
-                }
-                let mut orig_ex: *mut c_void = std::ptr::null_mut();
-                if MH_CreateHook(present_ex_addr, hooked_present_ex as *mut c_void, &mut orig_ex)
-                    == MH_OK
-                {
-                    ORIG_PRESENT_EX.store(orig_ex, Ordering::Release);
-                    if MH_EnableHook(present_ex_addr) == MH_OK {
-                        PRESENT_EX_TARGET.store(present_ex_addr, Ordering::Release);
-                        log_msg!(
-                            "[PROTO-RTX] Hooked PresentEx at {}\n",
-                            describe_code_addr(present_ex_addr)
-                        );
-                    } else {
-                        MH_RemoveHook(present_ex_addr);
-                        ORIG_PRESENT_EX.store(std::ptr::null_mut(), Ordering::Release);
-                    }
-                }
-            }
+            hook_present_ex_target(present_ex_addr);
         }
     }
 }
@@ -490,15 +741,18 @@ unsafe fn hooked_create_device_common(
         (0, 0, 0)
     };
     let orig: CreateDeviceFn = std::mem::transmute(orig_ptr);
-    let hr = orig(
-        p_d3d,
-        adapter,
-        device_type,
-        h_focus_window,
-        behavior_flags,
-        p_presentation_parameters,
-        pp_returned_device_interface,
-    );
+    let hr = {
+        let _in_cd = ThreadCounterGuard::enter(&IN_CREATE_DEVICE);
+        orig(
+            p_d3d,
+            adapter,
+            device_type,
+            h_focus_window,
+            behavior_flags,
+            p_presentation_parameters,
+            pp_returned_device_interface,
+        )
+    };
     let out_dev = if !pp_returned_device_interface.is_null() {
         *pp_returned_device_interface
     } else {
@@ -563,16 +817,19 @@ unsafe fn hooked_create_device_ex_common(
         (0, 0, 0)
     };
     let orig: CreateDeviceExFn = std::mem::transmute(orig_ptr);
-    let hr = orig(
-        p_d3d,
-        adapter,
-        device_type,
-        h_focus_window,
-        behavior_flags,
-        p_presentation_parameters,
-        p_fullscreen_display_mode,
-        pp_returned_device_interface,
-    );
+    let hr = {
+        let _in_cd = ThreadCounterGuard::enter(&IN_CREATE_DEVICE);
+        orig(
+            p_d3d,
+            adapter,
+            device_type,
+            h_focus_window,
+            behavior_flags,
+            p_presentation_parameters,
+            p_fullscreen_display_mode,
+            pp_returned_device_interface,
+        )
+    };
     let out_dev = if !pp_returned_device_interface.is_null() {
         *pp_returned_device_interface as *mut IDirect3DDevice9
     } else {
@@ -893,12 +1150,98 @@ unsafe fn hook_d3d9_create_candidates(
         hook_create_device_ex_target(fallback_cdex);
     }
 
-    if probe_vtables {
+    // Resolve Remix Bridge COM vtables directly from in-memory MSVC x86 RTTI in <0.2 ms with ZERO
+    // IPC or dummy device creation. Pre-hooking CreateDevice/CreateDeviceEx AND Present/PresentEx/
+    // BeginScene/SwapChain::Present before any Direct3DCreate9 probe eliminates both the startup
+    // race against the main thread and silent failure when CreateDevice already ran or was wrapped.
+    let base = h_d3d9 as *const u8;
+    let rtti = resolve_remix_bridge_vtable_targets(h_d3d9);
+    let mut rtti_found_cd = false;
+    let mut rtti_found_device = false;
+    if let Some(rva) = rtti.create_device {
+        hook_create_device_target(base.add(rva) as *mut c_void);
+        rtti_found_cd = true;
+    }
+    if let Some(rva) = rtti.create_device_ex {
+        hook_create_device_ex_target(base.add(rva) as *mut c_void);
+    }
+    for rva in rtti.present.into_iter().flatten() {
+        hook_present_target(base.add(rva) as *mut c_void);
+        rtti_found_device = true;
+    }
+    for rva in rtti.present_ex.into_iter().flatten() {
+        hook_present_ex_target(base.add(rva) as *mut c_void);
+        rtti_found_device = true;
+    }
+    for rva in rtti.begin_scene.into_iter().flatten() {
+        hook_begin_scene_target(base.add(rva) as *mut c_void);
+        rtti_found_device = true;
+    }
+    if let Some(rva) = rtti.swapchain_present {
+        hook_swapchain_present_target(base.add(rva) as *mut c_void);
+        rtti_found_device = true;
+    }
+
+    // Verified static RVA fallback if RTTI was stripped in a known Remix Bridge binary.
+    if !rtti_found_cd || !rtti_found_device {
+        match identify_remix_bridge(h_d3d9) {
+            RemixBridgeIdentity::VerifiedV2 => {
+                if !rtti_found_cd {
+                    hook_create_device_target(base.add(0x52D40) as *mut c_void);
+                    hook_create_device_ex_target(base.add(0x52DA0) as *mut c_void);
+                    rtti_found_cd = true;
+                }
+                if !rtti_found_device {
+                    hook_present_target(base.add(0x31610) as *mut c_void);
+                    hook_present_ex_target(base.add(0x31660) as *mut c_void);
+                    hook_begin_scene_target(base.add(0x27C60) as *mut c_void);
+                    hook_begin_scene_target(base.add(0x27E80) as *mut c_void);
+                    hook_swapchain_present_target(base.add(0x5A950) as *mut c_void);
+                    rtti_found_device = true;
+                }
+            }
+            RemixBridgeIdentity::VerifiedV1 => {
+                if !rtti_found_cd {
+                    hook_create_device_target(base.add(0x51720) as *mut c_void);
+                    hook_create_device_ex_target(base.add(0x51780) as *mut c_void);
+                    rtti_found_cd = true;
+                }
+                if !rtti_found_device {
+                    hook_present_target(base.add(0x2FA00) as *mut c_void);
+                    hook_present_ex_target(base.add(0x2FA50) as *mut c_void);
+                    hook_begin_scene_target(base.add(0x263D0) as *mut c_void);
+                    hook_begin_scene_target(base.add(0x26630) as *mut c_void);
+                    hook_swapchain_present_target(base.add(0x57F40) as *mut c_void);
+                    rtti_found_device = true;
+                }
+            }
+            RemixBridgeIdentity::VerifiedGta4Fork => {
+                if !rtti_found_cd {
+                    hook_create_device_target(base.add(0x53900) as *mut c_void);
+                    hook_create_device_ex_target(base.add(0x53960) as *mut c_void);
+                    rtti_found_cd = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    log_msg!(
+        "[PROTO-RTX] Late-device pre-hooks ready (rttiCd={} rttiDev={} present={} presentEx={} beginScene={} swapChain={})\n",
+        rtti_found_cd as i32,
+        rtti_found_device as i32,
+        !PRESENT_HOOKS.targets[0].load(Ordering::Acquire).is_null() as i32,
+        !PRESENT_EX_HOOKS.targets[0].load(Ordering::Acquire).is_null() as i32,
+        !BEGIN_SCENE_HOOKS.targets[0].load(Ordering::Acquire).is_null() as i32,
+        !SWAPCHAIN_PRESENT_HOOKS.targets[0].load(Ordering::Acquire).is_null() as i32
+    );
+
+    // Only probe Direct3DCreate9/Ex trampolines when CreateDevice was not resolved from RTTI/table
+    // OR when an external wrapper redirected IAT/GPA away from pe_c9 (skip slot 0 if already known
+    // so we avoid an unnecessary cross-thread Remix bridge call racing against the main thread).
+    if probe_vtables && (!rtti_found_cd || c9_orig_len > 1 || c9ex_orig_len > 1) {
         let _probe = ThreadCounterGuard::enter(&IN_INTERNAL_D3D_PROBE);
-        // Probe each distinct Direct3DCreate9 trampoline (starting with real d3d9.dll) so BOTH
-        // Direct3D9Ex_LSS::CreateDevice/CreateDeviceEx AND any overlay wrapper vtables are hooked
-        // before the game calls CreateDevice — even if the game already called Direct3DCreate9!
-        for &orig_c9 in &c9_origs[..c9_orig_len] {
+        let c9_start = if rtti_found_cd && pe_c9.is_some() { 1 } else { 0 };
+        for &orig_c9 in &c9_origs[c9_start..c9_orig_len] {
             let fn_c9: Direct3DCreate9Fn = std::mem::transmute(orig_c9);
             let p_temp = fn_c9(D3D_SDK_VERSION);
             if !p_temp.is_null() {
@@ -906,7 +1249,8 @@ unsafe fn hook_d3d9_create_candidates(
                 com_release(p_temp);
             }
         }
-        for &orig_c9ex in &c9ex_origs[..c9ex_orig_len] {
+        let c9ex_start = if rtti_found_cd && pe_c9ex.is_some() { 1 } else { 0 };
+        for &orig_c9ex in &c9ex_origs[c9ex_start..c9ex_orig_len] {
             let fn_c9ex: Direct3DCreate9ExFn = std::mem::transmute(orig_c9ex);
             let mut p_temp_ex: *mut IDirect3D9Ex = std::ptr::null_mut();
             let hr = fn_c9ex(D3D_SDK_VERSION, &mut p_temp_ex);
@@ -916,6 +1260,76 @@ unsafe fn hook_d3d9_create_candidates(
             }
         }
     }
+}
+
+unsafe fn log_missing_device_diagnostic(h_d3d9: HMODULE, h_engine: HMODULE) {
+    let bridge_id = if !h_d3d9.is_null() {
+        identify_remix_bridge(h_d3d9)
+    } else {
+        RemixBridgeIdentity::Unknown
+    };
+    let iat_now = if !h_engine.is_null() {
+        resolve_pe_iat_target(h_engine, "d3d9.dll", "Direct3DCreate9")
+    } else {
+        None
+    };
+    if let Some(iat_c9) = iat_now {
+        let c9_stubs = [
+            hooked_direct3d_create9_0 as *mut c_void,
+            hooked_direct3d_create9_1 as *mut c_void,
+            hooked_direct3d_create9_2 as *mut c_void,
+            hooked_direct3d_create9_3 as *mut c_void,
+        ];
+        let _ = install_multi_hook(
+            &D3D_CREATE9_HOOKS,
+            c9_stubs,
+            iat_c9,
+            "Direct3DCreate9(watchdogIAT)",
+        );
+    }
+    let c9_t = D3D_CREATE9_HOOKS.targets[0].load(Ordering::Acquire);
+    let cd_t = CREATE_DEVICE_HOOKS.targets[0].load(Ordering::Acquire);
+    let pr_t = PRESENT_HOOKS.targets[0].load(Ordering::Acquire);
+    let bs_t = BEGIN_SCENE_HOOKS.targets[0].load(Ordering::Acquire);
+    let sc_t = SWAPCHAIN_PRESENT_HOOKS.targets[0].load(Ordering::Acquire);
+
+    const PROBE_MODS: [&[u8]; 16] = [
+        b"GameOverlayRenderer.dll\0",
+        b"RTSSHooks.dll\0",
+        b"DiscordHook.dll\0",
+        b"nvspcap.dll\0",
+        b"OWClient.dll\0",
+        b"graphics-hook32.dll\0",
+        b"SpecialK32.dll\0",
+        b"ReShade32.dll\0",
+        b"fraps32.dll\0",
+        b"bdcam.dll\0",
+        b"amdihk32.dll\0",
+        b"dxgi.dll\0",
+        b"dinput8.dll\0",
+        b"binkw32.dll\0",
+        b"prototype_fix.asi\0",
+        b"nvd3dum.dll\0",
+    ];
+    let mut loaded = Vec::new();
+    for &m in &PROBE_MODS {
+        if !GetModuleHandleA(m.as_ptr()).is_null() {
+            if let Ok(s) = std::str::from_utf8(&m[..m.len() - 1]) {
+                loaded.push(s);
+            }
+        }
+    }
+    log_msg!(
+        "[PROTO-RTX] DIAGNOSTIC: No D3D9 device captured after 12000ms (bridge={:?} iat={} bytes[c9={} cd={} present={} beginScene={} swapChain={}] mods=[{}])\n",
+        bridge_id,
+        describe_code_addr(iat_now.unwrap_or(std::ptr::null_mut())),
+        read_code_prefix_hex(c9_t, 6),
+        read_code_prefix_hex(cd_t, 6),
+        read_code_prefix_hex(pr_t, 6),
+        read_code_prefix_hex(bs_t, 6),
+        read_code_prefix_hex(sc_t, 6),
+        loaded.join(",")
+    );
 }
 
 unsafe extern "system" fn init_hook_thread(_: *mut c_void) -> DWORD {
@@ -1013,6 +1427,20 @@ unsafe extern "system" fn init_hook_thread(_: *mut c_void) -> DWORD {
     }
     if !d3d9_hooked {
         log_msg!("[PROTO-RTX] ERROR: d3d9.dll not found!\n");
+    } else {
+        // Lightweight one-shot watchdog: exits silently as soon as CreateDevice or late Present/
+        // BeginScene/SwapChain adoption captures the real device. If still missing after 12 s
+        // (past normal 5-8 s Remix shader prewarm), logs exact prologue bytes and loaded overlay
+        // DLL basenames once to expose post-hook overwrites or alternate d3d9 wrappers.
+        for tick in 0..52u32 {
+            if !active_device().is_null() {
+                break;
+            }
+            if tick == 48 {
+                log_missing_device_diagnostic(h_d3d9, h_engine);
+            }
+            Sleep(250);
+        }
     }
 
     0

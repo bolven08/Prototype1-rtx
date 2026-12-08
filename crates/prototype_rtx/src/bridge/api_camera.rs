@@ -243,6 +243,18 @@ pub fn update_api_camera(world_draws_last_frame: u64, camera_ready: bool) {
     }
 }
 
+/// Triggers a one-frame `rtx.neuralRadianceCache.resetHistory = True` pulse (automatically
+/// cleared back to `False` on the next `update_api_camera` call) so stale sky/GI radiance
+/// flushes immediately on `Original <-> Numos` sky switches or `Vanilla -> RT` transitions.
+pub fn request_nrc_history_reset() {
+    if ensure_connected()
+        && capabilities().set_config
+        && set_config_variable("rtx.neuralRadianceCache.resetHistory", "True")
+    {
+        STATE.write().nrc_reset_pulse_active = true;
+    }
+}
+
 pub fn reset_api_camera() {
     crate::bridge::vram_guard::trigger_transition_cooldown(
         crate::policy::static_ffp_policy::STATIC_FFP_COOLDOWN_FRAMES,

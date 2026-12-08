@@ -274,12 +274,26 @@ pub unsafe fn trim_stale_vehicle_paint(current_frame: u32, max_idle_frames: u32)
     let mut state = STATE.write();
     let mut freed = 0u32;
     for e in &mut state.cache {
-        if !e.result.is_null() && current_frame.wrapping_sub(e.used) >= max_idle_frames {
+        if !e.result.is_null()
+            && crate::bridge::vram_guard::is_frame_age_stale(current_frame, e.used, max_idle_frames)
+        {
             e.clear_deferred(current_frame);
             freed += 1;
         }
     }
     freed
+}
+
+/// Refreshes `used` timestamps of all live baked vehicle paint slots when resuming RT from
+/// vanilla passthrough so previously baked car textures do not stall on re-bake.
+pub fn touch_vehicle_paint_frames(current_frame: u32) {
+    let mut state = STATE.write();
+    for e in &mut state.cache {
+        if !e.result.is_null() {
+            e.used = current_frame;
+        }
+    }
+    state.built_frame = u32::MAX;
 }
 
 pub fn vehicle_paint_vram_stats() -> (u32, u64) {

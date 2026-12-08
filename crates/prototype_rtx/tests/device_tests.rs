@@ -1635,11 +1635,26 @@ fn particle_query_replay_device() {
                     assert_eq!(stats.unrelated_writes, expected, "mode={mode}: {stats:?}");
                 }
                 "discard-vb" => {
-                    assert_eq!(stats.replayed, 0, "mode={mode}: {stats:?}");
-                    assert_eq!(stats.invalidated, expected, "mode={mode}: {stats:?}");
+                    // V60.4: Dynamic particle VB was written before the draw inside the mirror,
+                    // so mid-query `D3DLOCK_DISCARD` replays the exact pre-discard snapshot instead
+                    // of dropping 66-72% of fire & smoke particles.
+                    assert_eq!(stats.queued, expected, "mode={mode}: {stats:?}");
+                    assert_eq!(stats.replayed, expected, "mode={mode}: {stats:?}");
+                    assert_eq!(stats.snapshot_replayed, expected, "mode={mode}: {stats:?}");
+                    assert_eq!(stats.invalidated, 0, "mode={mode}: {stats:?}");
                     assert_eq!(stats.discard_writes, expected, "mode={mode}: {stats:?}");
                 }
-                "dirty-vb" | "dirty-ib" => {
+                "dirty-vb" => {
+                    // Frame 0 precedes the first observed dynamic VB lock after registration, so it
+                    // safely invalidates without drawing unmirrored bytes; frames 1..FRAMES have
+                    // valid snapshots and recover every overwritten draw cleanly.
+                    assert_eq!(stats.queued, expected, "mode={mode}: {stats:?}");
+                    assert_eq!(stats.invalidated, 2, "mode={mode}: {stats:?}");
+                    assert_eq!(stats.replayed, expected - 2, "mode={mode}: {stats:?}");
+                    assert_eq!(stats.snapshot_replayed, expected - 2, "mode={mode}: {stats:?}");
+                }
+                "dirty-ib" => {
+                    // Index buffer overwrites are not snapshotted and must still strictly invalidate.
                     assert_eq!(stats.replayed, 0, "mode={mode}: {stats:?}");
                     assert_eq!(stats.invalidated, expected, "mode={mode}: {stats:?}");
                 }

@@ -2600,6 +2600,15 @@ pub fn initialize_texture_bridge() {
     );
 }
 
+/// Synchronizes `texture_bridge`'s internal frame counter to the global `Present` frame counter
+/// (preventing cache timestamp drift across vanilla D3D9 passthrough when `texture_bridge_frame`
+/// is skipped).
+pub fn sync_texture_bridge_frame(frame: u32) {
+    with_state(|st| {
+        st.frame = frame;
+    });
+}
+
 pub fn texture_bridge_frame(camera_ready: bool) {
     end_depth_batch();
     unsafe { particle_query_replay_frame() };
@@ -2658,7 +2667,9 @@ pub fn texture_bridge_frame(camera_ready: bool) {
             .depth_batch_reuses
             .saturating_add(HOT_DEPTH_BATCH_REUSES.swap(0, Ordering::Relaxed));
 
-        st.frame += 1;
+        let next_frame = st.frame.wrapping_add(1);
+        let global_frame = crate::bridge::vram_guard::current_vram_frame();
+        st.frame = crate::bridge::vram_guard::effective_retire_base_frame(next_frame, global_frame);
         st.dumps_this_frame = 0;
         st.samples_this_frame = 0;
         st.submission_count = 0;
@@ -3852,7 +3863,11 @@ impl MaterialDrawScope {
             && is_facade_glow_pair(shader.hash, vs_hash)
         {
             let is_lod = shader.hash == 0x60F8_D280_1374_E3BB;
-            let cull_rear = !CAPTURE_ACTIVE.load(Ordering::Relaxed)
+            let is_horizon = shader.hash == 0x8F29_7D90_5593_7476;
+            // Horizon backdrop ring (`8F29`) uses identity world matrix (`world_pos = 0,0,0`)
+            // spanning 360° around Manhattan — never rear-cull it by origin position.
+            let cull_rear = !is_horizon
+                && !CAPTURE_ACTIVE.load(Ordering::Relaxed)
                 && smart360_emissive_lod_active()
                 && world_pos
                     .zip(current_main_camera_eye_forward())
