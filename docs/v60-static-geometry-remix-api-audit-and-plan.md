@@ -114,9 +114,9 @@ flowchart TD
 
 ### 2.2 Подводные камни, которые необходимо учесть в дизайне
 
-1. **Совместимость с 30 существующими USD PBR-модами (`rtx-remix/mods/`):**
-   - Все пользовательские моды (`P1City`, `P1City2`, `P1MilitaryBase`, `P1interior`, `Tank`, `prototype_rtx_water` и др.) привязаны по шаблону `over "RootNode/Looks/mat_<16-HEX-HASH>"`.
-   - Так как 32-битный мост **отбрасывает `AssetKeyEXT`** и не экспортирует **`dxvk_GetTextureHash`**, единственно надёжный способ сохранить 100% замен PBR-текстур — передавать в `remixapi_MaterialInfo::hash` **точный 64-битный `XXH3` хеш D3D9-текстуры** с Stage 0 (совпадающий байт-в-байт с хешером DXVK-Remix для верхнего мипа DXT1/DXT3/DXT5/BGRA8). В `math/texture_hash.rs` уже есть `long_texture_hash` (`> 240` байт); потребуется дополнить короткий путь (`<= 240` байт) и верифицировать 1-в-1 совпадение с хешами из `rtx.conf` и `P1City/mod.usda`.
+1. **Совместимость с опциональными USD-слоями материалов (`rtx-remix/mods/`):**
+   - Пользовательские слои замены материалов привязываются по шаблону `over "RootNode/Looks/mat_<16-HEX-HASH>"`.
+   - Так как 32-битный мост **отбрасывает `AssetKeyEXT`** и не экспортирует **`dxvk_GetTextureHash`**, единственно надёжный способ сохранить стабильную привязку материалов — передавать в `remixapi_MaterialInfo::hash` **точный 64-битный `XXH3` хеш D3D9-текстуры** с Stage 0 (совпадающий байт-в-байт с хешером DXVK-Remix для верхнего мипа DXT1/DXT3/DXT5/BGRA8). В `math/texture_hash.rs` уже есть `long_texture_hash` (`> 240` байт); потребуется дополнить короткий путь (`<= 240` байт) и верифицировать 1-в-1 совпадение с хешами из `rtx.conf`.
    - Для текстур без USD-замены необходимо передавать базовую текстуру через `CreateTexture` (проверив на Этапе 1 точный формат передачи хэндла/пути в `MaterialInfoOpaqueEXT` на 32-bit мосте), чтобы ванильные здания не стали белыми/серыми.
 2. **Многостримовые форматы вершин и `TRIANGLESTRIP`:**
    - Статика Манхэттена (`pure3d::Mesh`) использует 2 стрима (например, `Stream 0 stride=48`: `POSITION FLOAT4, NORMAL FLOAT4, TC7 FLOAT4` + `Stream 1 stride=12`: `COLOR0 UBYTE4N, TEXCOORD0 FLOAT2`), а также `TRIANGLELIST` и `TRIANGLESTRIP`, `BaseVertexIndex`, `StartIndex` и 16/32-битные индексы.
@@ -166,14 +166,14 @@ flowchart LR
 - **Критерии проверки:**
   - `remix-dxvk.log` `[AccelMem]`: `merged: >0 buckets, >0 instances` (вместо `0`); падение `double-buffered` и `BLAS refit` с ~2000/кадр до `<300–500/кадр`.
   - `remix-dxvk.log` `[SceneRetained]`: резкое снижение `not static` и `not on the preserve path`.
-  - В игре: все PBR-материалы (`P1City`, `P1City2`, дороги) выглядят идентично при переключении тумблера в ImGui, нет смещённой/пропавшей геометрии, измеримый рост FPS.
+  - В игре: все текстуры и опциональные USD-слои материалов выглядят идентично при переключении тумблера в ImGui, нет смещённой/пропавшей геометрии, измеримый рост FPS.
 
 ---
 
 ### Этап 1 — Минимальный рабочий прототип Remix API (1 класс статики)
 - **Объём работ:**
   - Бинарная верификация и FFI-описания в `ffi/remix_api.rs` с compile-time `size_of`/`offset_of` проверками для `RemixApiMeshInfo`, `RemixApiMeshInfoSurfaceTriangles`, `RemixApiHardcodedVertex`, `RemixApiMaterialInfo`, `RemixApiMaterialInfoOpaqueEXT`, `RemixApiTextureInfo` + обёртки в `remix_api_client.rs` (`create_mesh`, `destroy_mesh`, `create_material`, `destroy_material`, `create_texture`, `destroy_texture`, `draw_instance`).
-  - Полный `XXH3_64bits` хешер верхнего мипа D3D9-текстур (DXT1/DXT3/DXT5/BGRA8, короткий + длинный путь) с юнит-тестами и сверкой 1-в-1 против хешей в `P1City/mod.usda` / `rtx.conf`.
+  - Полный `XXH3_64bits` хешер верхнего мипа D3D9-текстур (DXT1/DXT3/DXT5/BGRA8, короткий + длинный путь) с юнит-тестами и сверкой 1-в-1 против хешей в `rtx.conf`.
   - Новый модуль `bridge/api_static_mesh.rs`:
     - Перехват **одного** массового и чистого непрозрачного класса статических мешей города (выбранного по статистике Этапа 0 — без `facade_glow`, без альфа-бленда).
     - Однократная распаковка VB/IB (поддержка multi-stream, `BaseVertexIndex`, `StartIndex`, `TRIANGLELIST`/`TRIANGLESTRIP`) в `RemixApiHardcodedVertex` -> `CreateMesh` (с лимитом холодных созданий на кадр, например `<= 16–32/кадр`, чтобы не было фризов).
@@ -216,7 +216,7 @@ flowchart LR
 - **Объём работ:**
   - Перевод жёстких динамических объектов (статический VB/IB, изменяющаяся каждый кадр мировая матрица `D3DTS_WORLD`): автомобили, танки, вертолёты, физические пропы.
   - Меш создаётся один раз (`CreateMesh`), каждый кадр в `DrawInstance` обновляется только 3×4 матрица -> **0 `BLAS refit`**, только дешёвое обновление трансформа в TLAS.
-  - Поддержка краски авто (`vehicle_paint`) через пул квантованных `MaterialHandle` (64–128 слотов) с сохранением `prototype_rtx_vehicle_pbr`, `Tank/mod.usda` и `helicopter/mod.usda`.
+  - Поддержка краски авто (`vehicle_paint`) через пул квантованных `MaterialHandle` (64–128 слотов) с сохранением стабильных хешей материалов для опциональных USD-слоёв техники.
   - Раздельный тумблер в ImGui: `Rigid Dynamic (Vehicles & Props)`.
 - **Критерии проверки:**
   - Транспорт, танки и вертолёты в движении рендерятся без артефактов, рассинхронизации колёс/кузова и без роста `BLAS refit`; PBR-моды техники работают корректно.
@@ -239,5 +239,5 @@ flowchart LR
 |---|---|
 | **Скиннинг, частицы, UI не трогаем** | Жёсткий фильтр по `VertexDeclaration` (запрет `BLENDWEIGHT`/`BLENDINDICES`/`POSITIONT`), `ALPHABLENDENABLE == 0`, исключение пар `particles_policy` / `smoke_bridge` / `window_glow` / `water` — всё остаётся на D3D9/FFP-фолбэке. |
 | **Безопасная отладка и замер FPS** | Независимые переключатели в ImGui (`Insert`/`F10`) и `[RemixApi]` в `prototype_rtx.ini` для каждого класса геометрии (мгновенное переключение `Remix API <-> D3D9` в реальном времени). |
-| **Совместимость с USD PBR-модами** | На Этапе 0 — нативные D3D9 текстуры без смены хешей; на Этапах 1–4 — точный `XXH3_64bits` хеш верхнего мипа D3D9-текстуры в `remixapi_MaterialInfo::hash` + сверка с `rtx-remix/mods/*/mod.usda`. |
+| **Совместимость с USD-слоями материалов** | На Этапе 0 — нативные D3D9 текстуры без смены хешей; на Этапах 1–4 — точный `XXH3_64bits` хеш верхнего мипа D3D9-текстуры в `remixapi_MaterialInfo::hash` + сверка с `rtx-remix/mods/*/mod.usda`. |
 | **Отсутствие утечек при стриминге** | Хуки `Release` на VB/IB/Texture + версионирование на `Lock(write)` + 5-кадровая очередь retirement (`vram_guard.rs`) + LRU/TTL-эвикция с явным `DestroyMesh` / `DestroyMaterial` / `DestroyTexture`. |

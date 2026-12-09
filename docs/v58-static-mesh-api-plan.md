@@ -64,7 +64,7 @@ Because the 32-bit v2.0.0 bridge **drops `AssetKeyEXT` on both `CreateMaterial` 
 2. Instead, Remix identifies API meshes/materials by `mesh.hash` / `material.hash` (`0x...`) matching `/RootNode/meshes/mesh_<HASH>` and `/RootNode/Looks/mat_<HASH>` (or D3D9 texture hash when texture is bound).
 3. **Consequence for Phase 2:**
    - Do **not** migrate static Manhattan geometry that relies on existing `rtx-remix/mods/` USD texture/mesh hash replacements until EITHER (a) `CreateMaterial` passes the exact existing D3D9 texture/material hash so USD overrides bind 1:1, OR (b) Remix Plus v2.x bridges `AssetKeyEXT` + `Retained Instances` + `RequestVramCompaction` to 32-bit `d3d9.dll`.
-   - Meanwhile, **`V24-WATER` (~10 draws/frame)** uses a single synthetic material key (`0x3D53DA886D93E7A8`, `prototype_rtx_water/mod.usda`) and is 100% safe as the first Phase 2 geometric API pilot!
+   - Meanwhile, **`V24-WATER` (~10 draws/frame)** uses a single synthetic material key (`0x3D53DA886D93E7A8`) and is 100% safe as the first Phase 2 geometric API pilot!
 
 ---
 
@@ -113,11 +113,11 @@ Water is the ideal first geometric API pilot under the reserved `ApiWaterEnabled
   - `(ps = A144955438BF455D, vs = 5EFC09D442557467)`
   - `(ps = 32D4BFB769F6C4BC, vs = 472411AEA125B1C0)`
 - **Volume:** Only ~8–12 draws/frame (negligible IPC cost even without `Retained Instances`).
-- **Material identity:** Single canonical texture hash `0x3D53DA886D93E7A8` (`rtx.animatedWaterTextures`, `rtx-remix/mods/prototype_rtx_water/mod.usda`).
+- **Material identity:** Single canonical texture hash `0x3D53DA886D93E7A8` (`rtx.animatedWaterTextures`).
 - **Implementation steps for Phase 2.1 (`ApiWaterEnabled=1`):**
   1. Intercept matched water draws in `MaterialDrawScope` / `hooks.rs`, mirror the VB/IB slice once keyed by `(vb_ptr, ib_ptr, base_vertex, start_index, prim_count, vb_version)`.
   2. Convert vertex positions + normals + UV0 into `remixapi_HardcodedVertex` and call `CreateMesh` (cached handle per water tile, evicted on `Reset` or unused > 120 frames).
-  3. Create one persistent `TranslucentEXT` water material via `CreateMaterial` referencing `water_material_key.dds` (matching `0x3D53DA886D93E7A8` so `prototype_rtx_water/mod.usda` applies automatically).
+  3. Create one persistent `TranslucentEXT` water material via `CreateMaterial` keyed to `0x3D53DA886D93E7A8` so any optional user-provided water USD layer binds automatically.
   4. Submit via `DrawInstance` with `category_flags = REMIXAPI_INSTANCE_CATEGORY_BIT_ANIMATED_WATER` (`1 << 7`) and the verified `matrices.world` 3×4 transform, then skip the D3D9 draw (`self.skip_draw = true`).
   5. Keep `ApiWaterEnabled=0` as instant D3D9 fallback.
 

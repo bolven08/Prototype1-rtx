@@ -6,12 +6,12 @@
   <a href="README.md">English</a> | <strong>Русский</strong>
 </p>
 
-# Prototype RTX Compatibility Mod (v60.1)
+# Prototype RTX Compatibility Mod (v60.7)
 
 Нативный 32-битный слой совместимости на Rust (`prototype_rtx.asi`) и вспомогательный 64-битный сервис (`prototype_sky_reader.exe`) для работы трассировки пути **NVIDIA RTX Remix Plus 2.0+ (Remix API 1.0.0)** в ***Prototype* (2009)** (движок Titanium / Pure3D от Radical Entertainment).
 
 > [!WARNING]
-> **Статус ранней тестовой сборки (v60.1):** Это рабочая тестовая версия в активной разработке. Возможны периодические вылеты, недоработки материалов/освещения и визуальные артефакты.
+> **Статус ранней тестовой сборки (v60.7):** Это чистая рабочая сборка слоя совместимости **без встроенных PBR-паков**. Возможны периодические вылеты, недоработки освещения/эффектов и визуальные артефакты.
 
 ---
 
@@ -34,7 +34,7 @@
 `prototype_rtx.asi` связывает движок Titanium / Pure3D с **RTX Remix Plus 2.0+ (`Remix API 1.0.0`)** через независимые переключатели по категориям (`[RemixApi]`) с сохранением рабочего D3D9-фолбэка:
 
 - **Прямая интеграция Remix API 1.0.0:** источники света движка (`CreateLight` / `DestroyLight` / `DrawLightInstance`), детектор скачков камеры (сброс истории SHaRC / NRC / Smart 360°), синхронизация тумана/атмосферы, игровых параметров `__proto.*` и цветокоррекции по времени суток.
-- **Stage 0 `StaticFfpBypass`:** переводит проверенную статичную непрозрачную геометрию города на Fixed-Function Pipeline (`SetVertexShader(NULL)` + `SetPixelShader(NULL)`), выводя DXVK-Remix из тяжёлого пути `useVertexCapture` / покадрового `BLAS refit` в режим `merged BLAS` с сохранением нативных D3D9-хешей текстур (`mat_<HASH>`) для всех USD PBR-модов — с защитой скайдома и бэкдропов.
+- **Stage 0 `StaticFfpBypass`:** переводит проверенную статичную непрозрачную геометрию города на Fixed-Function Pipeline (`SetVertexShader(NULL)` + `SetPixelShader(NULL)`), выводя DXVK-Remix из тяжёлого пути `useVertexCapture` / покадрового `BLAS refit` в режим `merged BLAS` с сохранением нативных D3D9-хешей текстур (`mat_<HASH>`) для опциональных слоёв замены RTX Remix — с защитой скайдома и бэкдропов.
 - **Smart 360° Visibility (`Mode=4`):** сохраняет 100% геометрии в основном фрустуме камеры и выборочно догружает геометрию за спиной по тирам дистанции/размера, с учётом направления солнца (кастеры теней), отражений, света и эмиссивов.
 - **Внутриигровое D3D9-меню (`Insert` / `F10`) и горячая перезагрузка (`F9`):** настройка всех подсистем в реальном времени с сохранением в `prototype_rtx.ini`.
 
@@ -97,11 +97,12 @@ Cargo workspace (`Cargo.toml`) собирает два бинарника:
 
 ## Настройка Bridge и конфигов
 
-Эталонные конфиги сборки v60.1 лежат в каталоге [`configs/`](configs/):
+Эталонные конфиги сборки v60.7 лежат в каталоге [`configs/`](configs/):
 - [`configs/bridge.conf`](configs/bridge.conf) → `<Папка игры>\.trex\bridge.conf`
 - [`configs/prototype_rtx.ini`](configs/prototype_rtx.ini) → `<Папка игры>\prototype_rtx.ini`
 - [`configs/rtx.conf`](configs/rtx.conf) → `<Папка игры>\rtx.conf`
 - [`configs/user.conf`](configs/user.conf) → `<Папка игры>\user.conf`
+- [`configs/weather/`](configs/weather/) (`Cloudy.conf`, `Haze.conf`, `Infected.conf`, `Night.conf`) → `<Папка игры>\rtx-remix\weather\`
 
 ### Ключевые параметры `.trex\bridge.conf` (Remix Plus v2)
 
@@ -141,9 +142,9 @@ Cargo workspace (`Cargo.toml`) собирает два бинарника:
 |---|---|
 | ![Дневной кадр и меню ImGui](docs/media/shot_01_daytime_imgui_menu.jpg) | ![Ночные витрины и отражения](docs/media/shot_02_night_storefronts_reflections.jpg) |
 
-| Ночной проспект и светящиеся окна | PBR-материалы транспорта и уличные отражения |
+| Ночной проспект и светящиеся окна | Покраска транспорта, стёкла и уличные отражения |
 |---|---|
-| ![Ночной проспект](docs/media/shot_03_night_avenue_windows.jpg) | ![PBR транспорта и улица](docs/media/shot_04_vehicle_pbr_street.jpg) |
+| ![Ночной проспект](docs/media/shot_03_night_avenue_windows.jpg) | ![Транспорт и уличные отражения](docs/media/shot_04_vehicle_pbr_street.jpg) |
 
 <p align="center">
   <img src="docs/media/shot_05_rooftop_city_panorama.jpg" alt="Ночная панорама Манхэттена с крыши" width="100%">
@@ -196,14 +197,14 @@ build.cmd
 
 ### Сборка Windows-установщика (Inno Setup 6)
 
-Скрипт установщика расположен в [`installer/prototype_rtx_installer.iss`](installer/prototype_rtx_installer.iss). Он собирает многотомный установщик (`DiskSpanning=yes`, `DiskSliceSize=1800000000`, `lzma2/fast`) без включения бинарников рантайма RTX Remix:
+Скрипт установщика расположен в [`installer/prototype_rtx_installer.iss`](installer/prototype_rtx_installer.iss). Он собирает **только** бинарники слоя совместимости, конфиги, погодные пресеты и опциональные сохранения напрямую из репозитория в один лёгкий `.exe` (без PBR-паков и без рантайма RTX Remix):
 
 ```powershell
-# Быстрое UI-превью (без упаковки ассетов)
-ISCC.exe /DUI_PREVIEW installer\prototype_rtx_installer.iss
+# Чистая публичная сборка установщика (out\installer\Prototype_RTX_v60.7_Setup.exe)
+ISCC.exe installer\prototype_rtx_installer.iss
 
-# Чистая публичная / Nexus Mods сборка установщика (Prototype_RTX_v60.1_Nexus_Setup.exe + Setup-1..2.bin)
-ISCC.exe /DNEXUS_EDITION installer\prototype_rtx_installer.iss
+# Быстрое UI-превью
+ISCC.exe /DUI_PREVIEW installer\prototype_rtx_installer.iss
 ```
 
 ---
@@ -214,31 +215,25 @@ ISCC.exe /DNEXUS_EDITION installer\prototype_rtx_installer.iss
 
 ### Обязательные внешние зависимости (устанавливаются отдельно)
 
-Публичный установщик (~2.5 ГБ для скачивания / ~5 ГБ на диске, включает **32 пакета материалов** в `rtx-remix\mods\`) **не** содержит сторонние игровые ассеты, фиксы вылетов и рантаймы RTX Remix. Установите их отдельно до запуска установщика:
+Публичный установщик содержит **только ядро мода совместимости и конфиги** (без встроенных PBR-паков, сторонних игровых ассетов, фиксов вылетов и рантаймов RTX Remix). Установите зависимости отдельно до запуска установщика:
 
 1. **Prototype Crash Fix** ([PrototypeFix](https://www.nexusmods.com/prototype/mods/52)) — загрузчик ASI (`binkw32.dll` для `prototype_rtx.asi`) и исправление вылетов на современных ПК.
-2. **prototype 2015 Remastered model material textures** — https://www.nexusmods.com/prototype/mods/85
-3. **Один из рантаймов RTX Remix на выбор** *(не устанавливать оба одновременно)*:
+2. **Один из рантаймов RTX Remix на выбор** *(не устанавливать оба одновременно)*:
    - **RTX Remix Plus 2.0+** *(рекомендуемый)* — https://github.com/RemixProjGroup/dxvk-remix/
    - **ИЛИ** альтернативный форк **GTAIV RTX Remix Runtime 1.8.0** *(от xoxor4d)*
 
 ### Порядок установки
 
 1. **Установите Prototype Crash Fix** в корневую папку *Prototype* (2009) (и примените патч запуска для Steam при необходимости).
-2. **Установите [prototype 2015 Remastered model material textures](https://www.nexusmods.com/prototype/mods/85)** по его инструкции.
-3. **Установите ОДИН рантайм RTX Remix:** распакуйте либо **RTX Remix Plus 2.0+** ([RemixProjGroup/dxvk-remix](https://github.com/RemixProjGroup/dxvk-remix/)), либо **GTAIV RTX Remix Runtime 1.8.0** (*от xoxor4d*) в корневую папку игры (рядом с `prototypef.exe` должны появиться `d3d9.dll` и папка `.trex\`).
-4. **Скачайте и запустите установщик v60.1:** из раздела [**Releases**](../../releases) (или с [Nexus Mods](https://www.nexusmods.com/prototype/mods/148)) скачайте **все 3 файла** (~2.5 ГБ суммарно) в **одну папку**:
-   - `Prototype_RTX_v60.1_Nexus_Setup.exe`
-   - `Prototype_RTX_v60.1_Nexus_Setup-1.bin`
-   - `Prototype_RTX_v60.1_Nexus_Setup-2.bin`
-   Запустите `Prototype_RTX_v60.1_Nexus_Setup.exe` и укажите папку с игрой. Установщик сохранит исходный `.trex\bridge.conf` в `_rtx_mod_backup\` и установит `prototype_rtx.asi`, `prototype_rtx.ini`, `prototype_sky_reader.exe`, настроенные `rtx.conf` / `user.conf`, **32 пакета материалов** в `rtx-remix\mods\` и сохранения (опционально, с бэкапом существующих сохранений в `Документы\Prototype_backup`).
-5. **Параметры запуска:** пропишите в свойствах запуска игры (Steam → Свойства → Параметры запуска, или в ярлыке):
+2. **Установите ОДИН рантайм RTX Remix:** распакуйте либо **RTX Remix Plus 2.0+** ([RemixProjGroup/dxvk-remix](https://github.com/RemixProjGroup/dxvk-remix/)), либо **GTAIV RTX Remix Runtime 1.8.0** (*от xoxor4d*) в корневую папку игры (рядом с `prototypef.exe` должны появиться `d3d9.dll` и папка `.trex\`).
+3. **Скачайте и запустите `Prototype_RTX_v60.7_Setup.exe`:** из раздела [**Releases**](../../releases) скачайте и запустите `Prototype_RTX_v60.7_Setup.exe` и укажите папку с игрой. Установщик сохранит исходный `.trex\bridge.conf` в `_rtx_mod_backup\` и установит `prototype_rtx.asi`, `prototype_rtx.ini`, `prototype_sky_reader.exe`, настроенные `rtx.conf` / `user.conf`, конфиги погоды Numos в `rtx-remix\weather\` и сохранения (опционально, с бэкапом существующих сохранений в `Документы\Prototype_backup`).
+4. **Параметры запуска:** пропишите в свойствах запуска игры (Steam → Свойства → Параметры запуска, или в ярлыке):
    ```text
    NoMovie Windowed
    ```
-6. **Чистый откат:** запустите `_rtx_mod_uninstall\unins000.exe` (или удалите через «Установленные приложения» Windows). Деинсталлятор удалит файлы мода и вернёт исходный `.trex\bridge.conf`, не затрагивая оригинальные архивы игры, отдельно установленный мод на текстуры, Prototype Crash Fix, рантайм RTX Remix и резервную копию сохранений (`Документы\Prototype_backup`).
+5. **Чистый откат:** запустите `_rtx_mod_uninstall\unins000.exe` (или удалите через «Установленные приложения» Windows). Деинсталлятор удалит файлы мода и вернёт исходный `.trex\bridge.conf`, не затрагивая оригинальные архивы игры, Prototype Crash Fix, рантайм RTX Remix и резервную копию сохранений (`Документы\Prototype_backup`).
 
-### Известные проблемы (v60.1)
+### Известные проблемы (v60.7)
 
 - **Статус тестовой сборки:** при длительных сессиях или быстрых переходах между сценами возможны редкие вылеты GPU/моста.
 - **Частицы и материалы:** часть эффектов, альфа-объектов, дальних LOD и водных/отражающих поверхностей ещё дорабатывается.
@@ -248,7 +243,6 @@ ISCC.exe /DNEXUS_EDITION installer\prototype_rtx_installer.iss
 
 ## Благодарности и дисклеймер
 
-- **[hopelessnes5](https://github.com/hopelessnes5/)** — PBR-материалы.
 - **[RTX Remix Plus (`RemixProjGroup/dxvk-remix`)](https://github.com/RemixProjGroup/dxvk-remix)** — расширенный рантайм DXVK-Remix и мост Remix API 1.0.0.
 - **[NVIDIA RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix)** — платформа трассировки пути и инструментарий.
 - **[PrototypeFix](https://www.nexusmods.com/prototype/mods/52)** (автор *emoose*) — фиксы вылетов, Ultimate ASI Loader (`binkw32.dll`) и патч запуска Steam-версии.

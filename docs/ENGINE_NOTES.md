@@ -175,7 +175,7 @@ When submitted with programmable shaders bound, DXVK-Remix runs `rtx.useVertexCa
 `[RemixApi] StaticFfpBypass=1` (`crates/prototype_rtx/src/policy/static_ffp_policy.rs`) resolves this at Stage 0:
 1. Classifies draws with zero per-frame allocations: indexed, non-UP, `D3DPOOL_MANAGED`, buffers untouched by non-readonly `Lock` for `>= 30` frames, `POSITION0` `FLOAT3/4`, no `POSITIONT`, no `BLENDWEIGHT/BLENDINDICES`, no quantized normals, opaque (`ALPHABLENDENABLE == FALSE`), valid `World` + `WVP`, not sky/backdrop/non-scene/cubemap.
 2. Temporarily binds `SetVertexShader(NULL)` + `SetPixelShader(NULL)` and sets Stage 0 `D3DTSS_COLOROP = D3DTOP_SELECTARG1 (D3DTA_TEXTURE)` (preventing Stream 1 `COLOR0` from darkening building albedo), restoring all states immediately after the draw.
-3. Result: DXVK-Remix classifies city meshes as `static`, enables `merged BLAS`, keeps 100% identical D3D9 `mat_<HASH>` texture hashes for all USD PBR mods, and lifts GPU utilization significantly.
+3. Result: DXVK-Remix classifies city meshes as `static`, enables `merged BLAS`, keeps 100% identical D3D9 `mat_<HASH>` texture hashes for optional USD replacement layers, and lifts GPU utilization significantly.
 
 ---
 

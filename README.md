@@ -6,12 +6,12 @@
   <strong>English</strong> | <a href="README.ru.md">Русский</a>
 </p>
 
-# Prototype RTX Compatibility Mod (v60.1)
+# Prototype RTX Compatibility Mod (v60.7)
 
 A native 32-bit Rust compatibility layer (`prototype_rtx.asi`) and companion 64-bit helper (`prototype_sky_reader.exe`) enabling **NVIDIA RTX Remix Plus 2.0+ (Remix API 1.0.0)** path tracing in ***Prototype* (2009)** (Radical Entertainment Titanium / Pure3D engine).
 
 > [!WARNING]
-> **Early Test Build Status (v60.1):** This release is a working early engineering test build. Expect occasional crashes, shader/material edge cases, and visual artifacts as lighting, alpha-handling, and static batching continue to evolve.
+> **Early Test Build Status (v60.7):** This release is a working compatibility layer build **without bundled PBR material packs**. Expect occasional crashes, shader edge cases, and visual artifacts as lighting, alpha-handling, and static batching continue to evolve.
 
 ---
 
@@ -34,7 +34,7 @@ A native 32-bit Rust compatibility layer (`prototype_rtx.asi`) and companion 64-
 `prototype_rtx.asi` bridges the Titanium / Pure3D engine to **RTX Remix Plus 2.0+ (`Remix API 1.0.0`)** with independent per-category switches (`[RemixApi]`) and clean D3D9 fallbacks:
 
 - **Direct Remix API 1.0.0 integration:** engine lights (`CreateLight` / `DestroyLight` / `DrawLightInstance`), camera cut discontinuity detection (flushing SHaRC / NRC / Smart 360° history), fog/atmosphere transmittance, `__proto.*` game values, and time-of-day color grading.
-- **Stage 0 `StaticFfpBypass`:** switches verified static opaque city geometry to Fixed-Function Pipeline (`SetVertexShader(NULL)` + `SetPixelShader(NULL)`) so DXVK-Remix exits per-frame `useVertexCapture` / `BLAS refit` and enables static merged BLAS while preserving native D3D9 `mat_<HASH>` texture hashes for USD PBR mods — with explicit skydome/backdrop protection.
+- **Stage 0 `StaticFfpBypass`:** switches verified static opaque city geometry to Fixed-Function Pipeline (`SetVertexShader(NULL)` + `SetPixelShader(NULL)`) so DXVK-Remix exits per-frame `useVertexCapture` / `BLAS refit` and enables static merged BLAS while preserving native D3D9 `mat_<HASH>` texture hashes for optional RTX Remix replacement layers — with explicit skydome/backdrop protection.
 - **Smart 360° Visibility (`Mode=4`):** keeps 100% of the primary camera frustum while selectively submitting behind-camera geometry by distance/size tiers, sun-aware shadow casters, reflections, lights, and emissives.
 - **In-game D3D9 overlay (`Insert` / `F10`) & hot-reload (`F9`):** live runtime tuning for Remix API, Smart 360°, particles, and INI serialization without restarting the game.
 
@@ -97,11 +97,12 @@ To break the CPU bottleneck caused by DXVK-Remix running `useVertexCapture` and 
 
 ## Bridge & Runtime Configuration
 
-Reference configurations for v60.1 are stored in [`configs/`](configs/):
+Reference configurations for v60.7 are stored in [`configs/`](configs/):
 - [`configs/bridge.conf`](configs/bridge.conf) -> `<GameDir>\.trex\bridge.conf`
 - [`configs/prototype_rtx.ini`](configs/prototype_rtx.ini) -> `<GameDir>\prototype_rtx.ini`
 - [`configs/rtx.conf`](configs/rtx.conf) -> `<GameDir>\rtx.conf`
 - [`configs/user.conf`](configs/user.conf) -> `<GameDir>\user.conf`
+- [`configs/weather/`](configs/weather/) (`Cloudy.conf`, `Haze.conf`, `Infected.conf`, `Night.conf`) -> `<GameDir>\rtx-remix\weather\`
 
 ### Key `.trex\bridge.conf` Settings (Remix Plus v2)
 
@@ -141,9 +142,9 @@ Reference configurations for v60.1 are stored in [`configs/`](configs/):
 |---|---|
 | ![Daytime & ImGui Menu](docs/media/shot_01_daytime_imgui_menu.jpg) | ![Night Storefronts](docs/media/shot_02_night_storefronts_reflections.jpg) |
 
-| Night Avenue & Emissive Skyscrapers | Vehicle PBR Paint, Glass & Street Reflections |
+| Night Avenue & Emissive Skyscrapers | Vehicle Paint, Glass & Street Reflections |
 |---|---|
-| ![Night Avenue](docs/media/shot_03_night_avenue_windows.jpg) | ![Vehicle PBR Street](docs/media/shot_04_vehicle_pbr_street.jpg) |
+| ![Night Avenue](docs/media/shot_03_night_avenue_windows.jpg) | ![Vehicle Paint and Street](docs/media/shot_04_vehicle_pbr_street.jpg) |
 
 <p align="center">
   <img src="docs/media/shot_05_rooftop_city_panorama.jpg" alt="Manhattan Rooftop Night Panorama" width="100%">
@@ -196,14 +197,14 @@ build.cmd
 
 ### Building the Windows Installer (Inno Setup 6)
 
-The installer script lives at [`installer/prototype_rtx_installer.iss`](installer/prototype_rtx_installer.iss). It produces a multi-volume (`DiskSpanning=yes`, `DiskSliceSize=1800000000`, `lzma2/fast`) Windows setup package excluding the RTX Remix runtime binaries:
+The installer script lives at [`installer/prototype_rtx_installer.iss`](installer/prototype_rtx_installer.iss). It packages **only** the compatibility binaries, configurations, weather presets, and optional saves directly from this repository into a single lightweight executable (no PBR material packs or RTX Remix runtime binaries):
 
 ```powershell
-# Fast UI preview build (no asset packing)
-ISCC.exe /DUI_PREVIEW installer\prototype_rtx_installer.iss
+# Clean public release installer (out\installer\Prototype_RTX_v60.7_Setup.exe)
+ISCC.exe installer\prototype_rtx_installer.iss
 
-# Clean public / Nexus Mods release installer (Prototype_RTX_v60.1_Nexus_Setup.exe + Setup-1..2.bin)
-ISCC.exe /DNEXUS_EDITION installer\prototype_rtx_installer.iss
+# Fast UI preview build
+ISCC.exe /DUI_PREVIEW installer\prototype_rtx_installer.iss
 ```
 
 ---
@@ -214,31 +215,25 @@ ISCC.exe /DNEXUS_EDITION installer\prototype_rtx_installer.iss
 
 ### Required External Dependencies (Install Separately)
 
-The public release installer (~2.5 GB download / ~5 GB on disk, including **32 material packages** in `rtx-remix\mods\`) does **not** bundle third-party game assets, crash fixes, or RTX Remix runtimes. Install these separately first:
+The public release installer contains **only the compatibility mod core and configurations** (no bundled PBR material packs, third-party game assets, crash fixes, or RTX Remix runtimes). Install these separately first:
 
 1. **Prototype Crash Fix** ([PrototypeFix](https://www.nexusmods.com/prototype/mods/52)) — provides the ASI loader (`binkw32.dll` for `prototype_rtx.asi`) and modern CPU crash fixes.
-2. **prototype 2015 Remastered model material textures** — https://www.nexusmods.com/prototype/mods/85
-3. **One RTX Remix runtime of your choice** *(do **not** install both simultaneously)*:
+2. **One RTX Remix runtime of your choice** *(do **not** install both simultaneously)*:
    - **RTX Remix Plus 2.0+** *(recommended)* — https://github.com/RemixProjGroup/dxvk-remix/
    - **OR** alternative fork **GTAIV RTX Remix Runtime 1.8.0** *(by xoxor4d)*
 
 ### Step-by-Step Installation
 
 1. **Install Prototype Crash Fix** into your *Prototype* (2009) root folder (and apply its Steam launch fix if needed).
-2. **Install [prototype 2015 Remastered model material textures](https://www.nexusmods.com/prototype/mods/85)** following its instructions.
-3. **Install ONE RTX Remix runtime:** Extract either **RTX Remix Plus 2.0+** ([RemixProjGroup/dxvk-remix](https://github.com/RemixProjGroup/dxvk-remix/)) **or** **GTAIV RTX Remix Runtime 1.8.0** (*by xoxor4d*) into your *Prototype* game root folder (so `d3d9.dll` and `.trex\` are present next to `prototypef.exe`).
-4. **Download & run the v60.1 installer:** From this repository's [**Releases**](../../releases) (or [Nexus Mods](https://www.nexusmods.com/prototype/mods/148)), download **all 3 files** (~2.5 GB total) into the **same folder**:
-   - `Prototype_RTX_v60.1_Nexus_Setup.exe`
-   - `Prototype_RTX_v60.1_Nexus_Setup-1.bin`
-   - `Prototype_RTX_v60.1_Nexus_Setup-2.bin`
-   Run `Prototype_RTX_v60.1_Nexus_Setup.exe` and point it to your *Prototype* folder. Setup backs up the default `.trex\bridge.conf` into `_rtx_mod_backup\` and installs `prototype_rtx.asi`, `prototype_rtx.ini`, `prototype_sky_reader.exe`, tuned `rtx.conf` / `user.conf`, **32 material packs** in `rtx-remix\mods\`, and optional saves (`Documents\Prototype`, backing up existing saves to `Documents\Prototype_backup`).
-5. **Launch Options:** Add the following launch parameters (Steam → Properties → Launch Options, or shortcut target):
+2. **Install ONE RTX Remix runtime:** Extract either **RTX Remix Plus 2.0+** ([RemixProjGroup/dxvk-remix](https://github.com/RemixProjGroup/dxvk-remix/)) **or** **GTAIV RTX Remix Runtime 1.8.0** (*by xoxor4d*) into your *Prototype* game root folder (so `d3d9.dll` and `.trex\` are present next to `prototypef.exe`).
+3. **Download & run `Prototype_RTX_v60.7_Setup.exe`:** From this repository's [**Releases**](../../releases), download and run `Prototype_RTX_v60.7_Setup.exe` and point it to your *Prototype* folder. Setup backs up the default `.trex\bridge.conf` into `_rtx_mod_backup\` and installs `prototype_rtx.asi`, `prototype_rtx.ini`, `prototype_sky_reader.exe`, tuned `rtx.conf` / `user.conf`, Numos weather configs in `rtx-remix\weather\`, and optional saves (`Documents\Prototype`, backing up existing saves to `Documents\Prototype_backup`).
+4. **Launch Options:** Add the following launch parameters (Steam → Properties → Launch Options, or shortcut target):
    ```text
    NoMovie Windowed
    ```
-6. **Clean Uninstall:** Run `_rtx_mod_uninstall\unins000.exe` (or uninstall via Windows *Installed Apps*). It removes mod files and restores the original `.trex\bridge.conf` without touching original game archives, separately installed texture mods, Prototype Crash Fix, the RTX Remix runtime, or backed-up saves (`Documents\Prototype_backup`).
+5. **Clean Uninstall:** Run `_rtx_mod_uninstall\unins000.exe` (or uninstall via Windows *Installed Apps*). It removes mod files and restores the original `.trex\bridge.conf` without touching original game archives, Prototype Crash Fix, the RTX Remix runtime, or backed-up saves (`Documents\Prototype_backup`).
 
-### Known Issues (v60.1)
+### Known Issues (v60.7)
 
 - **Test-build stability:** Long play sessions or rapid scene transitions may still trigger occasional GPU/bridge crashes on certain scenes.
 - **Shader & material edge cases:** Some particles, alpha-blended props, distant LOD transitions, and water/reflection surfaces remain work in progress.
@@ -248,7 +243,6 @@ The public release installer (~2.5 GB download / ~5 GB on disk, including **32 m
 
 ## Credits & Disclaimer
 
-- **[hopelessnes5](https://github.com/hopelessnes5/)** — PBR materials.
 - **[RTX Remix Plus (`RemixProjGroup/dxvk-remix`)](https://github.com/RemixProjGroup/dxvk-remix)** — extended DXVK-Remix runtime & Remix API 1.0.0 bridge.
 - **[NVIDIA RTX Remix](https://github.com/NVIDIAGameWorks/rtx-remix)** — path-tracing runtime and toolkit.
 - **[PrototypeFix](https://www.nexusmods.com/prototype/mods/52)** (by *emoose*) — crash fixes, Ultimate ASI Loader (`binkw32.dll`), and Steam launch fix.

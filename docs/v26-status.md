@@ -30,8 +30,7 @@ User estimates bus was first/second and whip was last/penultimate; uncertain.
   absent: another material/LOD or missing sample remains possible. Prior
   01:25 captures had stable generated bus bindings. No demonstrated fix yet.
 * Last two captures have no saved DDS matching known whip material hash
-  37B94A4BBBE738CD. The 48-file budget can omit it. AlexWhipfist/mod.usda
-  contains material overrides only, not a mesh replacement. No demonstrated
+  37B94A4BBBE738CD. The 48-file budget can omit it. No demonstrated
   whip geometry fix yet. Do not hide another texture to work around this.
 
 ## Change
